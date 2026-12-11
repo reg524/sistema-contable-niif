@@ -144,8 +144,151 @@ def obtener_conexion():
     return conn
 
 
-def asegurar_columnas_multimoneda(conn):
-    """Agrega columnas multimoneda y control anti-duplicados si aún no existen."""
+def asegurar_esquema_base(conn):
+    """Crea tablas base si aún no existen y agrega columnas multimoneda / anti-duplicados."""
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS empresas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tipo_contribuyente TEXT NOT NULL,
+            cedula TEXT NOT NULL UNIQUE,
+            razon_social TEXT NOT NULL,
+            nombre_comercial TEXT DEFAULT '',
+            representante_legal TEXT DEFAULT '',
+            actividad_economica TEXT DEFAULT '',
+            fecha_inicio_actividades TEXT DEFAULT '',
+            activa INTEGER DEFAULT 1
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS plantilla_catalogo_cuentas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            codigo TEXT NOT NULL UNIQUE,
+            nombre TEXT NOT NULL,
+            tipo TEXT NOT NULL,
+            acepta_movimiento INTEGER DEFAULT 1
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS catalogo_cuentas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            empresa_id INTEGER NOT NULL,
+            codigo TEXT NOT NULL,
+            nombre TEXT NOT NULL,
+            tipo TEXT NOT NULL,
+            acepta_movimiento INTEGER DEFAULT 1,
+            UNIQUE(empresa_id, codigo)
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS saldos_iniciales (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            empresa_id INTEGER NOT NULL,
+            cuenta_id INTEGER NOT NULL,
+            fecha_inicio TEXT NOT NULL,
+            debe REAL DEFAULT 0.0,
+            haber REAL DEFAULT 0.0
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS asientos_cabecera (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            empresa_id INTEGER NOT NULL,
+            num_asiento INTEGER NOT NULL,
+            fecha TEXT NOT NULL,
+            periodo TEXT NOT NULL,
+            concepto TEXT NOT NULL,
+            tipo_asiento TEXT DEFAULT 'Diario',
+            fecha_registro TEXT DEFAULT '',
+            fecha_comprobante TEXT DEFAULT '',
+            forma_pago TEXT DEFAULT '',
+            num_comprobante TEXT DEFAULT '',
+            num_cheque TEXT DEFAULT '',
+            usuario_creacion TEXT DEFAULT '',
+            moneda_dig TEXT DEFAULT 'CRC',
+            tipo_cambio_bccr REAL DEFAULT 1.0,
+            modalidad_tc TEXT DEFAULT 'N/A',
+            huella_origen TEXT
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS asientos_detalle (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            asiento_id INTEGER NOT NULL,
+            cuenta_id INTEGER NOT NULL,
+            debe REAL DEFAULT 0.0,
+            haber REAL DEFAULT 0.0,
+            conciliado INTEGER DEFAULT 0,
+            moneda_origen TEXT DEFAULT 'CRC',
+            monto_usd_debe REAL DEFAULT 0.0,
+            monto_usd_haber REAL DEFAULT 0.0,
+            tipo_cambio_aplicado REAL DEFAULT 1.0
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS conciliaciones_bancarias (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            empresa_id INTEGER NOT NULL,
+            cuenta_id INTEGER NOT NULL,
+            anio INTEGER NOT NULL,
+            mes INTEGER NOT NULL,
+            fecha_desde TEXT,
+            fecha_hasta TEXT,
+            saldo_banco REAL DEFAULT 0.0,
+            saldo_libros_ini REAL DEFAULT 0.0,
+            saldo_libros_fin REAL DEFAULT 0.0,
+            saldo_conciliado REAL DEFAULT 0.0,
+            diferencia REAL DEFAULT 0.0,
+            fecha_actualizacion TEXT
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS declaraciones_iva (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            empresa_id INTEGER NOT NULL,
+            periodo TEXT NOT NULL,
+            ventas_gravadas REAL DEFAULT 0.0,
+            debito_fiscal REAL DEFAULT 0.0,
+            compras_gravadas REAL DEFAULT 0.0,
+            credito_fiscal REAL DEFAULT 0.0,
+            saldo_favor_ant REAL DEFAULT 0.0,
+            impuesto_pagar REAL DEFAULT 0.0,
+            fecha_guardado TEXT
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS declaraciones_renta (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            empresa_id INTEGER NOT NULL,
+            periodo_fiscal TEXT NOT NULL,
+            ingresos_brutos REAL DEFAULT 0.0,
+            costos_gastos REAL DEFAULT 0.0,
+            utilidad_contable REAL DEFAULT 0.0,
+            ajustes_fiscales REAL DEFAULT 0.0,
+            renta_liquida REAL DEFAULT 0.0,
+            impuesto_renta REAL DEFAULT 0.0,
+            fecha_guardado TEXT
+        )
+        """
+    )
+
     cols_cab = {
         r[1] for r in conn.execute("PRAGMA table_info(asientos_cabecera)").fetchall()
     }
@@ -174,7 +317,7 @@ def asegurar_columnas_multimoneda(conn):
 
 conn = obtener_conexion()
 inicializar_y_descargar_bd(conn)
-asegurar_columnas_multimoneda(conn)
+asegurar_esquema_base(conn)
 tc_bccr.asegurar_tabla_tc(conn)
 
 

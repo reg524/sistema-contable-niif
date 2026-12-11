@@ -1,6 +1,10 @@
 import datetime
+import hashlib
+import io
 import os
+import re
 import sqlite3
+import unicodedata
 import zipfile
 import pandas as pd
 import streamlit as st
@@ -91,6 +95,43 @@ def _parsear_fecha_segura(valor, por_defecto=datetime.date(2025, 1, 1)):
         return por_defecto
 
 
+def _limpiar_monto(serie):
+    """Limpia cadenas monetarias (₡, $, comas, espacios) y convierte a float."""
+    if pd.api.types.is_numeric_dtype(serie):
+        return pd.to_numeric(serie, errors="coerce").fillna(0.0)
+    limpio = (
+        serie.astype(str)
+        .str.replace("₡", "", regex=False)
+        .str.replace("¢", "", regex=False)
+        .str.replace("$", "", regex=False)
+        .str.replace("CRC", "", case=False, regex=False)
+        .str.replace("USD", "", case=False, regex=False)
+        .str.replace(" ", "", regex=False)
+        .str.strip()
+    )
+
+    def _a_float(txt):
+        if not txt or txt.lower() in ("nan", "none", ""):
+            return 0.0
+        if "," in txt and "." in txt:
+            if txt.rfind(",") > txt.rfind("."):
+                txt = txt.replace(".", "").replace(",", ".")
+            else:
+                txt = txt.replace(",", "")
+        elif "," in txt:
+            partes = txt.split(",")
+            if len(partes[-1]) == 2:
+                txt = txt.replace(".", "").replace(",", ".")
+            else:
+                txt = txt.replace(",", "")
+        try:
+            return float(txt)
+        except Exception:
+            return 0.0
+
+    return limpio.apply(_a_float)
+
+
 aplicar_estilos_corporativos()
 
 DB_PATH = "sistema_contable.db"
@@ -104,7 +145,7 @@ def obtener_conexion():
 
 
 def asegurar_columnas_multimoneda(conn):
-    """Agrega columnas multimoneda de forma segura si aún no existen."""
+    """Agrega columnas multimoneda y control anti-duplicados si aún no existen."""
     cols_cab = {
         r[1] for r in conn.execute("PRAGMA table_info(asientos_cabecera)").fetchall()
     }
@@ -114,6 +155,8 @@ def asegurar_columnas_multimoneda(conn):
         conn.execute("ALTER TABLE asientos_cabecera ADD COLUMN tipo_cambio_bccr REAL DEFAULT 1.0")
     if "modalidad_tc" not in cols_cab:
         conn.execute("ALTER TABLE asientos_cabecera ADD COLUMN modalidad_tc TEXT DEFAULT 'N/A'")
+    if "huella_origen" not in cols_cab:
+        conn.execute("ALTER TABLE asientos_cabecera ADD COLUMN huella_origen TEXT")
 
     cols_det = {
         r[1] for r in conn.execute("PRAGMA table_info(asientos_detalle)").fetchall()
@@ -287,6 +330,756 @@ def eliminar_cuenta_catalogo(conn, empresa_id, cuenta_id):
     )
     guardar_y_sincronizar(conn)
     return True, "Cuenta eliminada correctamente."
+
+
+def _normalizar_texto_comparacion(texto):
+    """Quita tildes, signos y sufijos societarios para comparar nombres de empresa/cliente."""
+    if not texto:
+        return ""
+    s = unicodedata.normalize("NFD", str(texto)).encode("ascii", "ignore").decode("utf-8")
+    s = s.upper()
+    s = re.sub(r"\b(S\.?A\.?|S\.?R\.?L\.?|LTDA\.?|LIMITADA|SOCIEDAD ANONIMA)\b", " ", s)
+    s = re.sub(r"[^A-Z0-9\s]", " ", s)
+    s = " ".join(s.split())
+    return s
+
+
+def _verificar_cliente_en_archivo(df_crudo, empresa_info):
+    """
+    Extrae el encabezado superior del archivo Excel y verifica si corresponde
+    al cliente/empresa activa seleccionada en el sistema.
+    Retorna: (coincide: bool | None, nombre_detectado: str, detalle: str)
+    """
+    if df_crudo is None or df_crudo.empty:
+        return None, "", "Archivo vacío."
+
+    lineas_superiores = []
+    for idx in range(min(8, len(df_crudo))):
+        for val in df_crudo.iloc[idx].tolist():
+            if pd.notna(val):
+                txt = str(val).strip()
+                if txt and not txt.lower().startswith("unnamed"):
+                    for sublinea in txt.splitlines():
+                        sub = sublinea.strip()
+                        if sub and len(sub) >= 4:
+                            lineas_superiores.append(sub)
+
+    razon_act = str(empresa_info.get("razon_social") or "").strip()
+    comercial_act = str(empresa_info.get("nombre_comercial") or "").strip()
+    cedula_act = re.sub(r"\D", "", str(empresa_info.get("cedula") or ""))
+
+    candidatos_empresa = [
+        _normalizar_texto_comparacion(razon_act),
+        _normalizar_texto_comparacion(comercial_act),
+    ]
+    candidatos_empresa = [c for c in candidatos_empresa if len(c) >= 4]
+
+    ignorar_palabras = {
+        "ventas resumido", "resumen de ventas", "reporte de ventas", "fecha", "total",
+        "subtotal", "comprobante", "factura", "moneda", "cliente", "receptor", "colones", "dolares"
+    }
+    posible_nombre_archivo = ""
+    for linea in lineas_superiores:
+        norm = _normalizar_texto_comparacion(linea)
+        if not norm or len(norm) < 5:
+            continue
+        if norm.lower() in ignorar_palabras:
+            continue
+        if re.match(r"^(DEL|AL|DESDE|HASTA|\d)", norm):
+            continue
+        posible_nombre_archivo = linea
+        break
+
+    texto_superior_norm = " | ".join(_normalizar_texto_comparacion(l) for l in lineas_superiores[:12])
+    texto_superior_digitos = re.sub(r"\D", "", " ".join(lineas_superiores[:12]))
+
+    if cedula_act and len(cedula_act) >= 9 and cedula_act in texto_superior_digitos:
+        return True, posible_nombre_archivo or razon_act, "Coincide por número de cédula en el encabezado."
+
+    for cand in candidatos_empresa:
+        if cand in texto_superior_norm:
+            return True, posible_nombre_archivo or razon_act, "Coincide con la empresa activa."
+        tokens_emp = [t for t in cand.split() if len(t) >= 3]
+        if len(tokens_emp) >= 2:
+            coincidencias = sum(1 for t in tokens_emp if re.search(rf"\b{re.escape(t)}\b", texto_superior_norm))
+            if coincidencias >= max(2, int(len(tokens_emp) * 0.75)):
+                return True, posible_nombre_archivo or razon_act, "Coincide con el nombre de la empresa activa."
+
+    if posible_nombre_archivo:
+        return (
+            False,
+            posible_nombre_archivo,
+            f"El archivo pertenece a '{posible_nombre_archivo}', pero la empresa activa es '{razon_act}'.",
+        )
+
+    return None, "", "No se detectó nombre de emisor en el encabezado del archivo."
+
+
+def _leer_archivo_ingresos(archivo):
+    """Lee archivos .xls, .xlsx o .csv (incluyendo .xls exportados como HTML/TSV)."""
+    nombre = str(getattr(archivo, "name", "") or "").lower()
+    raw_bytes = archivo.getvalue()
+
+    if nombre.endswith(".csv"):
+        return pd.read_csv(io.BytesIO(raw_bytes), header=None)
+
+    if nombre.endswith(".xlsx"):
+        return pd.read_excel(io.BytesIO(raw_bytes), engine="openpyxl", header=None)
+
+    try:
+        return pd.read_excel(io.BytesIO(raw_bytes), engine="xlrd", header=None)
+    except Exception:
+        pass
+
+    try:
+        tablas_html = pd.read_html(io.BytesIO(raw_bytes))
+        if tablas_html:
+            return max(tablas_html, key=lambda t: len(t))
+    except Exception:
+        pass
+
+    for sep in ("\t", ";", ","):
+        for enc in ("utf-8-sig", "latin-1", "cp1252"):
+            try:
+                df_txt = pd.read_csv(io.BytesIO(raw_bytes), sep=sep, encoding=enc, header=None)
+                if df_txt.shape[1] >= 2:
+                    return df_txt
+            except Exception:
+                continue
+
+    raise ValueError(
+        "No se pudo leer el archivo .xls. Verifique que tenga 'xlrd' instalado o guárdelo como .xlsx."
+    )
+
+
+def _normalizar_tabla_ingresos(df_crudo):
+    """
+    Detecta la fila real de encabezados en reportes exportados con títulos arriba
+    y asigna nombres limpios a las columnas.
+    """
+    if df_crudo is None or df_crudo.empty:
+        return df_crudo
+
+    pistas_encabezado = {
+        "fecha", "date", "fec", "emision", "emisión", "monto", "total",
+        "subtotal", "importe", "gravado", "exento", "iva", "impuesto",
+        "moneda", "cliente", "receptor", "comprobante", "documento", "clave", "tipo"
+    }
+
+    mejor_fila = 0
+    mejor_puntaje = -1
+    max_buscar = min(20, len(df_crudo))
+
+    for idx in range(max_buscar):
+        fila_vals = [str(x).strip().lower() for x in df_crudo.iloc[idx].tolist() if pd.notna(x)]
+        if not fila_vals:
+            continue
+        puntaje = 0
+        for val in fila_vals:
+            val_limpio = val.replace(".", "").replace(":", "").strip()
+            if val_limpio in pistas_encabezado or any(p in val_limpio for p in pistas_encabezado):
+                puntaje += 1
+        if puntaje > mejor_puntaje:
+            mejor_puntaje = puntaje
+            mejor_fila = idx
+
+    if mejor_puntaje >= 2:
+        encabezados = []
+        vistos = {}
+        for i, val in enumerate(df_crudo.iloc[mejor_fila].tolist()):
+            nombre_col = str(val).strip() if pd.notna(val) and str(val).strip() else f"Columna_{i+1}"
+            nombre_col = " ".join(nombre_col.split())
+            if nombre_col in vistos:
+                vistos[nombre_col] += 1
+                nombre_col = f"{nombre_col}_{vistos[nombre_col]}"
+            else:
+                vistos[nombre_col] = 1
+            encabezados.append(nombre_col)
+
+        df_limpio = df_crudo.iloc[mejor_fila + 1 :].copy()
+        df_limpio.columns = encabezados
+        df_limpio = df_limpio.dropna(how="all").reset_index(drop=True)
+        return df_limpio
+
+    df_limpio = df_crudo.copy()
+    df_limpio.columns = [f"Columna_{i+1}" for i in range(df_limpio.shape[1])]
+    df_limpio = df_limpio.dropna(how="all").reset_index(drop=True)
+    return df_limpio
+
+
+def _detectar_columna(columnas, candidatos):
+    """Busca la primera columna coincidente en un DataFrame."""
+    col_map = {str(c).strip().lower(): c for c in columnas}
+    for cand in candidatos:
+        if cand in col_map:
+            return col_map[cand]
+    for c_low, c_orig in col_map.items():
+        for cand in candidatos:
+            if cand in c_low:
+                return c_orig
+    return None
+
+
+def _detectar_columna_fecha_automatica(df):
+    """Detecta columna de fecha por nombre o por contenido con formato fecha."""
+    col_nom = _detectar_columna(df.columns, ["fecha", "emision", "emisión", "date", "fec", "dia", "día"])
+    if col_nom:
+        return col_nom
+
+    mejor_col = None
+    mejor_validas = 0
+    for col in df.columns:
+        serie_str = df[col].astype(str).str.strip()
+        if serie_str.str.len().median() > 25:
+            continue
+        fechas = pd.to_datetime(df[col], format="mixed", dayfirst=True, errors="coerce")
+        validas = int(fechas.notna().sum())
+        if validas > mejor_validas:
+            mejor_validas = validas
+            mejor_col = col
+    return mejor_col if mejor_validas >= 1 else None
+
+
+def _detectar_columna_monto_automatica(df, excluir_col=None):
+    """Detecta columna de monto por nombre o por contenido numérico."""
+    col_nom = _detectar_columna(
+        df.columns,
+        [
+            "total", "monto", "ingreso", "ingresos", "importe", "subtotal",
+            "neto", "gravado", "haber", "valor", "venta", "ventas"
+        ],
+    )
+    if col_nom and col_nom != excluir_col:
+        return col_nom
+
+    mejor_col = None
+    mejor_suma = -1.0
+    for col in df.columns:
+        if col == excluir_col:
+            continue
+        low = str(col).lower()
+        if any(k in low for k in ["clave", "hora", "moneda", "estado", "tipo", "cedula", "cédula", "telefono", "teléfono"]):
+            continue
+        vals = _limpiar_monto(df[col])
+        positivos = vals[vals > 0]
+        if len(positivos) >= 1:
+            suma = float(positivos.sum())
+            if suma > mejor_suma:
+                mejor_suma = suma
+                mejor_col = col
+    return mejor_col
+
+
+def _calcular_huella_diaria(empresa_id, fecha_dia, cta_debe_id, tot_dia_crc, cant_movs):
+    """Genera un identificador único para evitar duplicar asientos diarios importados."""
+    firma = f"{int(empresa_id)}|{fecha_dia}|{int(cta_debe_id)}|{tot_dia_crc:.2f}|{int(cant_movs)}"
+    return hashlib.sha256(firma.encode("utf-8")).hexdigest()
+
+
+def importar_ingresos_acumulados_por_dia(
+    conn,
+    empresa_id,
+    df_raw,
+    cta_debe_id,
+    cta_haber_default_id,
+    col_fecha_sel=None,
+    col_monto_sel=None,
+    usuario_crea="Lic. Roy F. Esquivel González",
+    prefijo_concepto="Ingresos acumulados del día",
+):
+    """
+    Agrupa movimientos de ingresos de un Excel por fecha (día) y registra
+    un asiento contable diario acumulado en Colones (₡), evitando duplicados.
+    """
+    if df_raw is None or df_raw.empty:
+        return False, "El archivo no contiene filas de datos."
+
+    col_fecha = col_fecha_sel or _detectar_columna_fecha_automatica(df_raw)
+    col_monto = col_monto_sel or _detectar_columna_monto_automatica(df_raw, excluir_col=col_fecha)
+
+    if not col_fecha or not col_monto:
+        return (
+            False,
+            f"No se encontraron columnas de Fecha y Monto. Columnas detectadas: {list(df_raw.columns)}",
+        )
+
+    col_moneda = _detectar_columna(df_raw.columns, ["moneda", "currency", "divisa"])
+    col_tc = _detectar_columna(df_raw.columns, ["tipo_cambio", "tc", "tipocambio", "cambio"])
+    col_cta_ing = _detectar_columna(
+        df_raw.columns,
+        ["codigo_cuenta", "cuenta_ingreso", "cuenta", "cod_cuenta", "codigo"],
+    )
+
+    df_cat = obtener_catalogo(conn, empresa_id)
+    mapa_cod = {str(r["codigo"]).strip(): int(r["id"]) for _, r in df_cat.iterrows()}
+
+    df_work = df_raw.copy()
+    df_work["_fecha_dt"] = pd.to_datetime(df_work[col_fecha], format="mixed", dayfirst=True, errors="coerce").dt.date
+    df_work = df_work[df_work["_fecha_dt"].notna()].copy()
+    if df_work.empty:
+        return False, f"No se encontraron fechas válidas en la columna '{col_fecha}'."
+
+    df_work["_monto_orig"] = _limpiar_monto(df_work[col_monto])
+    df_work = df_work[df_work["_monto_orig"] > 0].copy()
+    if df_work.empty:
+        return False, f"No se encontraron montos mayores a cero en la columna '{col_monto}'."
+
+    if col_moneda:
+        df_work["_moneda"] = (
+            df_work[col_moneda]
+            .astype(str)
+            .str.strip()
+            .str.upper()
+            .apply(lambda m: "USD" if m in {"USD", "DOLARES", "DÓLARES", "$"} else "CRC")
+        )
+    else:
+        df_work["_moneda"] = "CRC"
+
+    montos_crc = []
+    montos_usd = []
+    tcs_usados = []
+    cache_tc_fecha = {}
+
+    for _, row in df_work.iterrows():
+        f_dt = row["_fecha_dt"]
+        m_orig = float(row["_monto_orig"])
+        mon = row["_moneda"]
+        if mon == "USD":
+            tc_val = None
+            if col_tc:
+                tc_cand = pd.to_numeric(row[col_tc], errors="coerce")
+                if pd.notna(tc_cand) and float(tc_cand) > 0:
+                    tc_val = float(tc_cand)
+            if tc_val is None:
+                if f_dt not in cache_tc_fecha:
+                    tc_b, _ = tc_bccr.obtener_tc_bccr(conn, f_dt, tipo_tc="compra")
+                    cache_tc_fecha[f_dt] = float(tc_b) if (tc_b and tc_b > 0) else 510.0
+                tc_val = cache_tc_fecha[f_dt]
+            montos_crc.append(round(m_orig * tc_val, 2))
+            montos_usd.append(round(m_orig, 2))
+            tcs_usados.append(tc_val)
+        else:
+            montos_crc.append(round(m_orig, 2))
+            montos_usd.append(0.0)
+            tcs_usados.append(1.0)
+
+    df_work["_monto_crc"] = montos_crc
+    df_work["_monto_usd"] = montos_usd
+    df_work["_tc"] = tcs_usados
+
+    if col_cta_ing:
+        df_work["_cta_haber_id"] = (
+            df_work[col_cta_ing]
+            .astype(str)
+            .str.strip()
+            .apply(lambda c: mapa_cod.get(c, int(cta_haber_default_id)))
+        )
+    else:
+        df_work["_cta_haber_id"] = int(cta_haber_default_id)
+
+    cur = conn.cursor()
+    huellas_existentes = {
+        r[0]
+        for r in cur.execute(
+            "SELECT huella_origen FROM asientos_cabecera WHERE empresa_id = ? AND huella_origen IS NOT NULL",
+            (int(empresa_id),),
+        ).fetchall()
+    }
+
+    max_num = cur.execute(
+        "SELECT COALESCE(MAX(num_asiento), 0) FROM asientos_cabecera WHERE empresa_id = ?",
+        (int(empresa_id),),
+    ).fetchone()[0]
+    sig_num = int(max_num) + 1
+
+    ahora_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    asientos_creados = 0
+    asientos_omitidos = 0
+    total_general_crc = 0.0
+
+    for fecha_dia, grupo_dia in df_work.groupby("_fecha_dt", sort=True):
+        tot_dia_crc = round(float(grupo_dia["_monto_crc"].sum()), 2)
+        if tot_dia_crc <= 0:
+            continue
+
+        cant_movs = len(grupo_dia)
+        huella = _calcular_huella_diaria(empresa_id, fecha_dia, cta_debe_id, tot_dia_crc, cant_movs)
+        if huella in huellas_existentes:
+            asientos_omitidos += 1
+            continue
+
+        tot_dia_usd = round(float(grupo_dia["_monto_usd"].sum()), 2)
+        tc_prom = round(float(grupo_dia["_tc"].mean()), 4)
+        periodo_str = fecha_dia.strftime("%Y-%m")
+        mon_cab = (
+            "USD"
+            if tot_dia_usd > 0 and tot_dia_usd == round(float(grupo_dia["_monto_orig"].sum()), 2)
+            else "CRC"
+        )
+
+        concepto_dia = f"{prefijo_concepto} {fecha_dia} ({cant_movs} mov. consolidados)"
+        if tot_dia_usd > 0:
+            concepto_dia += f" [Incluye USD $ {tot_dia_usd:,.2f}]"
+
+        cur.execute(
+            """
+            INSERT INTO asientos_cabecera (
+                empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento,
+                fecha_registro, fecha_comprobante, forma_pago, num_comprobante,
+                num_cheque, usuario_creacion, moneda_dig, tipo_cambio_bccr, modalidad_tc,
+                huella_origen
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(empresa_id),
+                sig_num,
+                str(fecha_dia),
+                periodo_str,
+                concepto_dia,
+                "Ingresos",
+                ahora_str,
+                str(fecha_dia),
+                "Consolidado Diario",
+                f"ING-{fecha_dia.strftime('%Y%m%d')}",
+                "",
+                str(usuario_crea).strip(),
+                mon_cab,
+                tc_prom,
+                "BCCR/Acumulado" if mon_cab == "USD" else "N/A",
+                huella,
+            ),
+        )
+        asiento_id = cur.lastrowid
+
+        cur.execute(
+            """
+            INSERT INTO asientos_detalle (
+                asiento_id, cuenta_id, debe, haber, conciliado,
+                moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado
+            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+            """,
+            (
+                asiento_id,
+                int(cta_debe_id),
+                tot_dia_crc,
+                0.0,
+                mon_cab,
+                tot_dia_usd,
+                0.0,
+                tc_prom,
+            ),
+        )
+
+        for cta_h_id, sub_h in grupo_dia.groupby("_cta_haber_id"):
+            m_h_crc = round(float(sub_h["_monto_crc"].sum()), 2)
+            m_h_usd = round(float(sub_h["_monto_usd"].sum()), 2)
+            if m_h_crc > 0:
+                cur.execute(
+                    """
+                    INSERT INTO asientos_detalle (
+                        asiento_id, cuenta_id, debe, haber, conciliado,
+                        moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado
+                    ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+                    """,
+                    (
+                        asiento_id,
+                        int(cta_h_id),
+                        0.0,
+                        m_h_crc,
+                        mon_cab,
+                        0.0,
+                        m_h_usd,
+                        tc_prom,
+                    ),
+                )
+
+        huellas_existentes.add(huella)
+        sig_num += 1
+        asientos_creados += 1
+        total_general_crc = round(total_general_crc + tot_dia_crc, 2)
+
+    if asientos_creados == 0 and asientos_omitidos > 0:
+        return (
+            False,
+            f"No se crearon asientos nuevos: los {asientos_omitidos} día(s) del archivo ya estaban contabilizados (evitando duplicados).",
+        )
+
+    if asientos_creados == 0:
+        return False, "No se generaron asientos diarios."
+
+    guardar_y_sincronizar(conn)
+    msg_dup = f" ({asientos_omitidos} día(s) ya existían y se omitieron para evitar duplicados)." if asientos_omitidos > 0 else "."
+    return (
+        True,
+        f"Se registraron {asientos_creados} asiento(s) diario(s) nuevos por ₡ {total_general_crc:,.2f}{msg_dup}",
+    )
+
+
+# ==========================================
+# EXPORTADORES DE LIBRO DIARIO (EXCEL, WORD, PDF)
+# ==========================================
+def obtener_detalle_libro_diario_rango(conn, empresa_id, f_desde, f_hasta):
+    """Obtiene todas las líneas de asientos en un rango de fechas para reportes."""
+    return pd.read_sql_query(
+        """
+        SELECT ac.num_asiento AS "Asiento",
+               ac.fecha AS "Fecha",
+               ac.tipo_asiento AS "Tipo",
+               COALESCE(ac.num_comprobante, '') AS "Comprobante",
+               ac.concepto AS "Concepto",
+               c.codigo AS "Código",
+               c.nombre AS "Cuenta",
+               COALESCE(ad.debe, 0.0) AS "Debe (₡)",
+               COALESCE(ad.haber, 0.0) AS "Haber (₡)"
+        FROM asientos_cabecera ac
+        JOIN asientos_detalle ad ON ac.id = ad.asiento_id
+        JOIN catalogo_cuentas c ON ad.cuenta_id = c.id
+        WHERE ac.empresa_id = ? AND ac.fecha BETWEEN ? AND ?
+        ORDER BY ac.fecha ASC, ac.num_asiento ASC, ad.id ASC
+        """,
+        conn,
+        params=(int(empresa_id), str(f_desde), str(f_hasta)),
+    )
+
+
+def generar_excel_libro_diario(empresa_info, df_resumen, df_detalle, f_desde, f_hasta):
+    """Genera un archivo Excel (.xlsx) formateado con el Libro Diario del rango."""
+    output = io.BytesIO()
+    razon = str(empresa_info.get("razon_social") or "Cliente")
+    cedula = str(empresa_info.get("cedula") or "")
+
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df_detalle.to_excel(writer, index=False, sheet_name="Detalle Libro Diario", startrow=4)
+        df_resumen.to_excel(writer, index=False, sheet_name="Resumen Asientos", startrow=4)
+
+        wb = writer.book
+        from openpyxl.styles import Alignment, Font, PatternFill
+
+        fill_hdr = PatternFill(start_color="1B365D", end_color="1B365D", fill_type="solid")
+        font_hdr = Font(color="FFFFFF", bold=True)
+        font_title = Font(size=13, bold=True, color="1B365D")
+
+        for ws_name, df_ref in [("Detalle Libro Diario", df_detalle), ("Resumen Asientos", df_resumen)]:
+            ws = wb[ws_name]
+            ws["A1"] = f"REPORTE DE LIBRO DIARIO — {razon}"
+            ws["A1"].font = font_title
+            ws["A2"] = f"Cédula: {cedula} | Período: Del {f_desde} al {f_hasta}"
+            ws["A3"] = f"Generado: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"
+
+            for col_idx in range(1, len(df_ref.columns) + 1):
+                cell = ws.cell(row=5, column=col_idx)
+                cell.fill = fill_hdr
+                cell.font = font_hdr
+                cell.alignment = Alignment(horizontal="center")
+
+            fila_tot = 6 + len(df_ref)
+            ws.cell(row=fila_tot, column=1, value="TOTALES").font = Font(bold=True)
+            for idx_c, col_name in enumerate(df_ref.columns, start=1):
+                if "(₡)" in str(col_name):
+                    tot_val = float(pd.to_numeric(df_ref[col_name], errors="coerce").fillna(0).sum())
+                    c_tot = ws.cell(row=fila_tot, column=idx_c, value=tot_val)
+                    c_tot.font = Font(bold=True)
+                    c_tot.number_format = "#,##0.00"
+                    for r_i in range(6, fila_tot):
+                        ws.cell(row=r_i, column=idx_c).number_format = "#,##0.00"
+
+            for col in ws.columns:
+                max_len = 0
+                col_letter = col[0].column_letter
+                for cell in col:
+                    if cell.row >= 5 and cell.value is not None:
+                        max_len = max(max_len, len(str(cell.value)))
+                ws.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 45)
+
+    return output.getvalue()
+
+
+def generar_word_libro_diario(empresa_info, df_detalle, f_desde, f_hasta):
+    """Genera un documento Word (.docx) con el Libro Diario del cliente y rango de fechas."""
+    from docx import Document
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Inches, Pt, RGBColor
+
+    doc = Document()
+    for section in doc.sections:
+        section.top_margin = Inches(0.6)
+        section.bottom_margin = Inches(0.6)
+        section.left_margin = Inches(0.5)
+        section.right_margin = Inches(0.5)
+
+    razon = str(empresa_info.get("razon_social") or "Cliente")
+    cedula = str(empresa_info.get("cedula") or "")
+
+    p_tit = doc.add_paragraph()
+    p_tit.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r_tit = p_tit.add_run(f"LIBRO DIARIO GENERAL\n{razon}")
+    r_tit.bold = True
+    r_tit.font.size = Pt(14)
+    r_tit.font.color.rgb = RGBColor(0x1B, 0x36, 0x5D)
+
+    p_sub = doc.add_paragraph()
+    p_sub.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    r_sub = p_sub.add_run(
+        f"Cédula: {cedula}  |  Rango de Fechas: Del {f_desde} al {f_hasta}\n"
+        f"Expresado en Colones Costarricenses (₡)"
+    )
+    r_sub.font.size = Pt(9.5)
+
+    cols = ["Asiento", "Fecha", "Comprobante", "Concepto", "Código", "Cuenta", "Debe (₡)", "Haber (₡)"]
+    tabla = doc.add_table(rows=1, cols=len(cols))
+    tabla.style = "Table Grid"
+    tabla.alignment = WD_TABLE_ALIGNMENT.CENTER
+
+    hdr_cells = tabla.rows[0].cells
+    for i, titulo_col in enumerate(cols):
+        hdr_cells[i].text = titulo_col
+        for p in hdr_cells[i].paragraphs:
+            for run in p.runs:
+                run.bold = True
+                run.font.size = Pt(8)
+
+    tot_debe = 0.0
+    tot_haber = 0.0
+    for _, row in df_detalle.iterrows():
+        d_val = float(row["Debe (₡)"])
+        h_val = float(row["Haber (₡)"])
+        tot_debe += d_val
+        tot_haber += h_val
+
+        row_cells = tabla.add_row().cells
+        vals = [
+            str(row["Asiento"]),
+            str(row["Fecha"]),
+            str(row["Comprobante"]),
+            str(row["Concepto"]),
+            str(row["Código"]),
+            str(row["Cuenta"]),
+            f"{d_val:,.2f}",
+            f"{h_val:,.2f}",
+        ]
+        for i, v in enumerate(vals):
+            row_cells[i].text = v
+            for p in row_cells[i].paragraphs:
+                if i >= 6:
+                    p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+                for run in p.runs:
+                    run.font.size = Pt(7.5)
+
+    tot_cells = tabla.add_row().cells
+    tot_cells[5].text = "TOTALES DEL PERÍODO (₡)"
+    tot_cells[6].text = f"{tot_debe:,.2f}"
+    tot_cells[7].text = f"{tot_haber:,.2f}"
+    for i in (5, 6, 7):
+        for p in tot_cells[i].paragraphs:
+            if i >= 6:
+                p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            for run in p.runs:
+                run.bold = True
+                run.font.size = Pt(8)
+
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def generar_pdf_libro_diario(empresa_info, df_detalle, f_desde, f_hasta):
+    """Genera un archivo PDF con el Libro Diario del cliente y rango de fechas."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import letter, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=landscape(letter),
+        leftMargin=24,
+        rightMargin=24,
+        topMargin=24,
+        bottomMargin=24,
+    )
+    styles = getSampleStyleSheet()
+    estilo_celda = ParagraphStyle("celda", parent=styles["Normal"], fontSize=7, leading=8.5)
+    estilo_hdr = ParagraphStyle(
+        "hdr", parent=styles["Normal"], fontSize=7.5, leading=9, textColor=colors.white, fontName="Helvetica-Bold"
+    )
+
+    razon = str(empresa_info.get("razon_social") or "Cliente")
+    cedula = str(empresa_info.get("cedula") or "")
+
+    elementos = [
+        Paragraph(f"<b>LIBRO DIARIO GENERAL — {razon}</b>", styles["Title"]),
+        Paragraph(
+            f"Cédula: <b>{cedula}</b> | Rango de Fechas: <b>Del {f_desde} al {f_hasta}</b> | Moneda: Colones (₡)",
+            styles["Normal"],
+        ),
+        Spacer(1, 10),
+    ]
+
+    data = [
+        [
+            Paragraph("Asiento", estilo_hdr),
+            Paragraph("Fecha", estilo_hdr),
+            Paragraph("Comprobante", estilo_hdr),
+            Paragraph("Concepto", estilo_hdr),
+            Paragraph("Código", estilo_hdr),
+            Paragraph("Cuenta Contable", estilo_hdr),
+            Paragraph("Debe (₡)", estilo_hdr),
+            Paragraph("Haber (₡)", estilo_hdr),
+        ]
+    ]
+
+    tot_debe = 0.0
+    tot_haber = 0.0
+    for _, row in df_detalle.iterrows():
+        d_val = float(row["Debe (₡)"])
+        h_val = float(row["Haber (₡)"])
+        tot_debe += d_val
+        tot_haber += h_val
+        data.append(
+            [
+                Paragraph(str(row["Asiento"]), estilo_celda),
+                Paragraph(str(row["Fecha"]), estilo_celda),
+                Paragraph(str(row["Comprobante"]), estilo_celda),
+                Paragraph(str(row["Concepto"]), estilo_celda),
+                Paragraph(str(row["Código"]), estilo_celda),
+                Paragraph(str(row["Cuenta"]), estilo_celda),
+                Paragraph(f"{d_val:,.2f}", estilo_celda),
+                Paragraph(f"{h_val:,.2f}", estilo_celda),
+            ]
+        )
+
+    data.append(
+        [
+            "",
+            "",
+            "",
+            "",
+            "",
+            Paragraph("<b>TOTALES (₡)</b>", estilo_celda),
+            Paragraph(f"<b>{tot_debe:,.2f}</b>", estilo_celda),
+            Paragraph(f"<b>{tot_haber:,.2f}</b>", estilo_celda),
+        ]
+    )
+
+    col_widths = [42, 58, 72, 185, 58, 165, 80, 80]
+    tabla = Table(data, colWidths=col_widths, repeatRows=1)
+    tabla.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1B365D")),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#CBD5E1")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, colors.HexColor("#F8FAFC")]),
+                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#E2E8F0")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("ALIGN", (6, 1), (7, -1), "RIGHT"),
+            ]
+        )
+    )
+    elementos.append(tabla)
+    doc.build(elementos)
+    return buf.getvalue()
 
 
 def ejecutar_backup_automatico(db_path):
@@ -584,7 +1377,6 @@ if menu == "🏢 Empresas y Catálogo":
         else:
             st.subheader(f"Catálogo de Cuentas — {empresa_info['razon_social']}")
 
-            # 1. Crear cuenta
             with st.form("form_nueva_cuenta", clear_on_submit=True):
                 st.markdown("**➕ Crear Nueva Cuenta**")
                 c1, c2, c3, c4 = st.columns([2, 4, 2, 2])
@@ -623,7 +1415,6 @@ if menu == "🏢 Empresas y Catálogo":
                     },
                 )
 
-                # 2. Modificar o borrar cuenta existente
                 st.divider()
                 st.markdown("**✏️ Modificar o 🗑️ Borrar Cuenta Existente**")
                 ids_cta = [int(x) for x in df_cat["id"].tolist()]
@@ -805,7 +1596,122 @@ elif menu == "📝 Asientos Contables":
         tab_reg, tab_cons = st.tabs(["✍️ Registrar Nuevo Asiento", "📖 Consultar Libro Diario"])
 
         with tab_reg:
-            # Creación rápida de cuenta sin salir de Asientos Contables
+            with st.expander("📥 Importar Ingresos Acumulados por Día (Excel de otro sistema)", expanded=False):
+                st.caption(
+                    "Sube el archivo de ingresos del otro sistema: valida que corresponda al cliente activo, "
+                    "evita duplicar días ya registrados, agrupa por **fecha (día)** y contabiliza."
+                )
+                df_cat_ing = obtener_catalogo(conn, empresa_id)
+                df_mov_ing = df_cat_ing[df_cat_ing["acepta_movimiento"] == 1].copy()
+
+                if not df_mov_ing.empty:
+                    opc_mov_ing = {
+                        f"{r['codigo']} - {r['nombre']} ({r['tipo']})": int(r["id"])
+                        for _, r in df_mov_ing.iterrows()
+                    }
+                    ctas_ing_filtro = df_mov_ing[
+                        df_mov_ing["tipo"].str.upper().str.contains("INGRESO")
+                        | df_mov_ing["codigo"].astype(str).str.startswith("4")
+                    ]
+                    opc_haber_ing = (
+                        {
+                            f"{r['codigo']} - {r['nombre']}": int(r["id"])
+                            for _, r in ctas_ing_filtro.iterrows()
+                        }
+                        if not ctas_ing_filtro.empty
+                        else opc_mov_ing
+                    )
+
+                    ic1, ic2, ic3 = st.columns(3)
+                    cta_debe_ing_lbl = ic1.selectbox(
+                        "Cuenta que recibe el ingreso (Debe - Caja/Banco/CxC):",
+                        list(opc_mov_ing.keys()),
+                        key="ing_dia_cta_debe",
+                    )
+                    cta_haber_ing_lbl = ic2.selectbox(
+                        "Cuenta de Ingreso por defecto (Haber):",
+                        list(opc_haber_ing.keys()),
+                        key="ing_dia_cta_haber",
+                    )
+                    prefijo_ing = ic3.text_input(
+                        "Descripción / Prefijo diario:",
+                        value="Ingresos acumulados del día",
+                        key="ing_dia_prefijo",
+                    )
+
+                    archivo_ing_dia = st.file_uploader(
+                        "Seleccionar archivo de ingresos (.xls, .xlsx o .csv)",
+                        type=["xls", "xlsx", "csv"],
+                        key="up_ingresos_acumulados_dia",
+                    )
+                    if archivo_ing_dia is not None:
+                        try:
+                            df_crudo_ing = _leer_archivo_ingresos(archivo_ing_dia)
+
+                            coincide_cli, nom_arch_cli, msg_cli = _verificar_cliente_en_archivo(
+                                df_crudo_ing, empresa_info
+                            )
+                            permitir_contabilizar = True
+                            if coincide_cli is True:
+                                st.success(f"✅ Verificación de cliente correcta: {msg_cli}")
+                            elif coincide_cli is False:
+                                st.error(
+                                    f"⛔ ALERTA DE CLIENTE DIFERENTE: {msg_cli} "
+                                    f"Verifique que no esté subiendo el archivo de otro cliente."
+                                )
+                                permitir_contabilizar = st.checkbox(
+                                    "Confirmo bajo mi responsabilidad que este archivo corresponde a la empresa activa",
+                                    key="forzar_cliente_diferente_ing",
+                                )
+                            else:
+                                st.info(f"ℹ️ {msg_cli}")
+
+                            df_ing_prev = _normalizar_tabla_ingresos(df_crudo_ing)
+                            st.dataframe(df_ing_prev.head(8), use_container_width=True, hide_index=True)
+
+                            cols_disp = list(df_ing_prev.columns)
+                            fec_auto = _detectar_columna_fecha_automatica(df_ing_prev)
+                            mto_auto = _detectar_columna_monto_automatica(df_ing_prev, excluir_col=fec_auto)
+
+                            sc1, sc2 = st.columns(2)
+                            col_fec_elegida = sc1.selectbox(
+                                "Columna de Fecha:",
+                                cols_disp,
+                                index=cols_disp.index(fec_auto) if fec_auto in cols_disp else 0,
+                                key="ing_dia_col_fecha",
+                            )
+                            idx_mto = cols_disp.index(mto_auto) if mto_auto in cols_disp else min(1, len(cols_disp) - 1)
+                            col_mto_elegida = sc2.selectbox(
+                                "Columna de Monto a Acumular:",
+                                cols_disp,
+                                index=idx_mto,
+                                key="ing_dia_col_monto",
+                            )
+
+                            if st.button(
+                                "⚡ Acumular por Día y Contabilizar Ingresos",
+                                type="primary",
+                                disabled=not permitir_contabilizar,
+                                key="btn_ing_dia",
+                            ):
+                                ok_i, msg_i = importar_ingresos_acumulados_por_dia(
+                                    conn,
+                                    empresa_id,
+                                    df_ing_prev,
+                                    cta_debe_id=opc_mov_ing[cta_debe_ing_lbl],
+                                    cta_haber_default_id=opc_haber_ing[cta_haber_ing_lbl],
+                                    col_fecha_sel=col_fec_elegida,
+                                    col_monto_sel=col_mto_elegida,
+                                    prefijo_concepto=prefijo_ing,
+                                )
+                                if ok_i:
+                                    st.success(msg_i)
+                                    st.rerun()
+                                else:
+                                    st.error(msg_i)
+                        except Exception as e:
+                            st.error(f"Error al leer el archivo de ingresos: {e}")
+
             with st.expander("➕ Crear Cuenta Rápida (sin ir a Catálogo de Cuentas)", expanded=False):
                 with st.form("form_cuenta_rapida_asiento", clear_on_submit=True):
                     rc1, rc2, rc3, rc4 = st.columns([2, 4, 2, 2])
@@ -935,7 +1841,6 @@ elif menu == "📝 Asientos Contables":
                         }
                     )
                 else:
-                    # Asegura que cualquier cuenta recién creada aparezca en las opciones del selector
                     df_prev = st.session_state["lineas_asiento_df"].copy()
                     df_prev["Cuenta"] = df_prev["Cuenta"].apply(
                         lambda x: x if x in opciones_cuentas else opciones_cuentas[0]
@@ -1070,7 +1975,7 @@ elif menu == "📝 Asientos Contables":
                         st.rerun()
 
         with tab_cons:
-            st.subheader("Consulta de Asientos Registrados (Expresados en Colones ₡)")
+            st.subheader(f"Consulta de Asientos Registrados — {empresa_info['razon_social']}")
             f1, f2 = st.columns(2)
             f_desde = f1.date_input("Desde", value=datetime.date(datetime.date.today().year, 1, 1), key="ld_desde")
             f_hasta = f2.date_input("Hasta", value=datetime.date.today(), key="ld_hasta")
@@ -1096,6 +2001,59 @@ elif menu == "📝 Asientos Contables":
             if df_asientos.empty:
                 st.info("No hay asientos en el rango seleccionado.")
             else:
+                df_detalle_rango = obtener_detalle_libro_diario_rango(conn, empresa_id, f_desde, f_hasta)
+                nombre_cli_archivo = re.sub(
+                    r"[^A-Za-z0-9_-]+", "_", str(empresa_info.get("razon_social") or "Cliente")
+                ).strip("_")
+                base_filename = f"Libro_Diario_{nombre_cli_archivo}_{f_desde}_a_{f_hasta}"
+
+                st.markdown("#### 📤 Descargar Reporte de Asientos por Cliente y Rango de Fechas")
+                b1, b2, b3 = st.columns(3)
+                with b1:
+                    excel_bytes = generar_excel_libro_diario(
+                        empresa_info,
+                        df_asientos.drop(columns=["id"]),
+                        df_detalle_rango,
+                        f_desde,
+                        f_hasta,
+                    )
+                    st.download_button(
+                        label="📊 Descargar Excel (.xlsx)",
+                        data=excel_bytes,
+                        file_name=f"{base_filename}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True,
+                    )
+                with b2:
+                    pdf_bytes = generar_pdf_libro_diario(
+                        empresa_info,
+                        df_detalle_rango,
+                        f_desde,
+                        f_hasta,
+                    )
+                    st.download_button(
+                        label="📕 Descargar PDF (.pdf)",
+                        data=pdf_bytes,
+                        file_name=f"{base_filename}.pdf",
+                        mime="application/pdf",
+                        use_container_width=True,
+                    )
+                with b3:
+                    word_bytes = generar_word_libro_diario(
+                        empresa_info,
+                        df_detalle_rango,
+                        f_desde,
+                        f_hasta,
+                    )
+                    st.download_button(
+                        label="📘 Descargar Word (.docx)",
+                        data=word_bytes,
+                        file_name=f"{base_filename}.docx",
+                        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        use_container_width=True,
+                    )
+
+                st.divider()
                 st.dataframe(df_asientos.drop(columns=["id"]), use_container_width=True, hide_index=True)
 
                 asiento_ver = st.selectbox(

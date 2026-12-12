@@ -5,3 +5,5 @@ python-docx
 reportlab
 fpdf2
 xlrd
+google-auth
+gspread

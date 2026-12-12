@@ -2,6 +2,4 @@ streamlit
 pandas
 openpyxl
 python-docx
-fpdf2
-gspread
-google-auth
+reportlab

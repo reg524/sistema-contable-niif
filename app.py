@@ -96,7 +96,7 @@ def _parsear_fecha_segura(valor, por_defecto=datetime.date(2025, 1, 1)):
 
 
 def _limpiar_monto(serie):
-    """Limpia cadenas monetarias (₡, $, comas, espacios) y convierte a float."""
+    """Limpia cadenas monetarias (₡, $, comas, espacios, paréntesis) y convierte a float."""
     if pd.api.types.is_numeric_dtype(serie):
         return pd.to_numeric(serie, errors="coerce").fillna(0.0)
     limpio = (
@@ -113,6 +113,13 @@ def _limpiar_monto(serie):
     def _a_float(txt):
         if not txt or txt.lower() in ("nan", "none", ""):
             return 0.0
+        negativo = False
+        if txt.startswith("(") and txt.endswith(")"):
+            negativo = True
+            txt = txt[1:-1].strip()
+        if txt.startswith("-"):
+            negativo = True
+            txt = txt[1:].strip()
         if "," in txt and "." in txt:
             if txt.rfind(",") > txt.rfind("."):
                 txt = txt.replace(".", "").replace(",", ".")
@@ -125,7 +132,8 @@ def _limpiar_monto(serie):
             else:
                 txt = txt.replace(",", "")
         try:
-            return float(txt)
+            val = float(txt)
+            return -val if negativo else val
         except Exception:
             return 0.0
 
@@ -606,7 +614,8 @@ def _normalizar_tabla_ingresos(df_crudo):
     pistas_encabezado = {
         "fecha", "date", "fec", "emision", "emisión", "monto", "total",
         "subtotal", "importe", "gravado", "exento", "iva", "impuesto",
-        "moneda", "cliente", "receptor", "comprobante", "documento", "clave", "tipo"
+        "descuento", "desc", "moneda", "cliente", "receptor", "comprobante",
+        "documento", "clave", "tipo", "cargo", "retencion", "retención", "propina"
     }
 
     mejor_fila = 0
@@ -650,13 +659,17 @@ def _normalizar_tabla_ingresos(df_crudo):
     return df_limpio
 
 
-def _detectar_columna(columnas, candidatos):
-    """Busca la primera columna coincidente en un DataFrame."""
-    col_map = {str(c).strip().lower(): c for c in columnas}
+def _detectar_columna(columnas, candidatos, excluir=None):
+    """Busca la primera columna coincidente en un DataFrame evitando falsos matches con 'total gravado'."""
+    excl = set(excluir or [])
+    col_map = {str(c).strip().lower(): c for c in columnas if c not in excl}
     for cand in candidatos:
         if cand in col_map:
             return col_map[cand]
+    es_busqueda_iva = any(k in candidatos for k in ["iva", "impuesto", "imp", "tax", "13%", "13"])
     for c_low, c_orig in col_map.items():
+        if es_busqueda_iva and "gravado" in c_low and "iva" not in c_low and "impuesto" not in c_low:
+            continue
         for cand in candidatos:
             if cand in c_low:
                 return c_orig
@@ -684,24 +697,38 @@ def _detectar_columna_fecha_automatica(df):
 
 
 def _detectar_columna_monto_automatica(df, excluir_col=None):
-    """Detecta columna de monto por nombre o por contenido numérico."""
+    """Detecta columna de monto principal (priorizando 'total gravado') por nombre o contenido numérico."""
+    excluir = [excluir_col] if excluir_col else []
     col_nom = _detectar_columna(
         df.columns,
         [
-            "total", "monto", "ingreso", "ingresos", "importe", "subtotal",
-            "neto", "gravado", "haber", "valor", "venta", "ventas"
+            "total gravado del 13%",
+            "total gravado",
+            "base gravada",
+            "gravado",
+            "subtotal",
+            "base",
+            "neto",
+            "venta",
+            "ventas",
+            "ingreso",
+            "ingresos",
+            "monto",
+            "importe",
+            "total",
         ],
+        excluir=excluir,
     )
-    if col_nom and col_nom != excluir_col:
+    if col_nom:
         return col_nom
 
     mejor_col = None
     mejor_suma = -1.0
     for col in df.columns:
-        if col == excluir_col:
+        if col in excluir:
             continue
         low = str(col).lower()
-        if any(k in low for k in ["clave", "hora", "moneda", "estado", "tipo", "cedula", "cédula", "telefono", "teléfono"]):
+        if any(k in low for k in ["clave", "hora", "moneda", "estado", "tipo", "cedula", "cédula", "telefono", "teléfono", "iva", "impuesto", "descuento", "desc"]):
             continue
         vals = _limpiar_monto(df[col])
         positivos = vals[vals > 0]
@@ -713,79 +740,71 @@ def _detectar_columna_monto_automatica(df, excluir_col=None):
     return mejor_col
 
 
-def _calcular_huella_diaria(empresa_id, fecha_dia, cta_debe_id, tot_dia_crc, cant_movs):
-    """Genera un identificador único para evitar duplicar asientos diarios importados."""
-    firma = f"{int(empresa_id)}|{fecha_dia}|{int(cta_debe_id)}|{tot_dia_crc:.2f}|{int(cant_movs)}"
+def _calcular_huella_diaria_detallada(empresa_id, fecha_dia, componentes_dict):
+    """
+    Genera una huella única basada en la empresa, fecha y desglose de componentes
+    (cuentas, montos y cantidad de movimientos).
+    """
+    partes = [f"{int(empresa_id)}", f"{fecha_dia}"]
+    for k in sorted(componentes_dict.keys()):
+        partes.append(f"{k}:{componentes_dict[k]}")
+    firma = "|".join(partes)
     return hashlib.sha256(firma.encode("utf-8")).hexdigest()
 
 
-def importar_ingresos_acumulados_por_dia(
-    conn,
-    empresa_id,
-    df_raw,
-    cta_debe_id,
-    cta_haber_default_id,
-    col_fecha_sel=None,
-    col_monto_sel=None,
-    usuario_crea="Lic. Roy F. Esquivel González",
-    prefijo_concepto="Ingresos acumulados del día",
-):
+def _buscar_asientos_diarios_previos(conn, empresa_id, fechas_lista, tipo_asiento_sel=None):
     """
-    Agrupa movimientos de ingresos de un Excel por fecha (día) y registra
-    un asiento contable diario acumulado en Colones (₡), evitando duplicados.
+    Busca asientos diarios ya registrados para la empresa y fechas indicadas
+    (correspondientes a importaciones diarias por comprobante MOV-YYYYMMDD).
     """
-    if df_raw is None or df_raw.empty:
-        return False, "El archivo no contiene filas de datos."
-
-    col_fecha = col_fecha_sel or _detectar_columna_fecha_automatica(df_raw)
-    col_monto = col_monto_sel or _detectar_columna_monto_automatica(df_raw, excluir_col=col_fecha)
-
-    if not col_fecha or not col_monto:
-        return (
-            False,
-            f"No se encontraron columnas de Fecha y Monto. Columnas detectadas: {list(df_raw.columns)}",
-        )
-
-    col_moneda = _detectar_columna(df_raw.columns, ["moneda", "currency", "divisa"])
-    col_tc = _detectar_columna(df_raw.columns, ["tipo_cambio", "tc", "tipocambio", "cambio"])
-    col_cta_ing = _detectar_columna(
-        df_raw.columns,
-        ["codigo_cuenta", "cuenta_ingreso", "cuenta", "cod_cuenta", "codigo"],
+    if not fechas_lista:
+        return pd.DataFrame(columns=["id", "num_asiento", "fecha", "tipo_asiento", "concepto", "monto_debe"])
+    fechas_str = sorted({str(f) for f in fechas_lista})
+    placeholders = ",".join(["?"] * len(fechas_str))
+    params = [int(empresa_id)] + fechas_str
+    return pd.read_sql_query(
+        f"""
+        SELECT ac.id, ac.num_asiento, ac.fecha, ac.tipo_asiento, ac.concepto,
+               COALESCE(SUM(ad.debe), 0.0) AS monto_debe
+        FROM asientos_cabecera ac
+        LEFT JOIN asientos_detalle ad ON ac.id = ad.asiento_id
+        WHERE ac.empresa_id = ?
+          AND ac.num_comprobante LIKE 'MOV-%'
+          AND ac.fecha IN ({placeholders})
+        GROUP BY ac.id
+        ORDER BY ac.fecha ASC, ac.num_asiento ASC
+        """,
+        conn,
+        params=params,
     )
 
-    df_cat = obtener_catalogo(conn, empresa_id)
-    mapa_cod = {str(r["codigo"]).strip(): int(r["id"]) for _, r in df_cat.iterrows()}
 
-    df_work = df_raw.copy()
-    df_work["_fecha_dt"] = pd.to_datetime(df_work[col_fecha], format="mixed", dayfirst=True, errors="coerce").dt.date
-    df_work = df_work[df_work["_fecha_dt"].notna()].copy()
-    if df_work.empty:
-        return False, f"No se encontraron fechas válidas en la columna '{col_fecha}'."
+def _eliminar_asientos_por_ids(conn, ids_asientos):
+    """Elimina detalle y cabecera de los asientos indicados."""
+    if not ids_asientos:
+        return 0
+    ids_limpios = [int(x) for x in ids_asientos]
+    placeholders = ",".join(["?"] * len(ids_limpios))
+    cur = conn.cursor()
+    cur.execute(f"DELETE FROM asientos_detalle WHERE asiento_id IN ({placeholders})", ids_limpios)
+    res = cur.execute(f"DELETE FROM asientos_cabecera WHERE id IN ({placeholders})", ids_limpios)
+    return int(res.rowcount or 0)
 
-    df_work["_monto_orig"] = _limpiar_monto(df_work[col_monto])
-    df_work = df_work[df_work["_monto_orig"] > 0].copy()
-    if df_work.empty:
-        return False, f"No se encontraron montos mayores a cero en la columna '{col_monto}'."
 
-    if col_moneda:
-        df_work["_moneda"] = (
-            df_work[col_moneda]
-            .astype(str)
-            .str.strip()
-            .str.upper()
-            .apply(lambda m: "USD" if m in {"USD", "DOLARES", "DÓLARES", "$"} else "CRC")
-        )
-    else:
-        df_work["_moneda"] = "CRC"
+def _convertir_serie_a_crc(conn, df_work, col_serie_nombre, col_moneda, col_tc, cache_tc_fecha):
+    """Convierte una serie numérica del Excel a Colones (₡) y retorna (lista_crc, lista_usd, lista_tc)."""
+    if not col_serie_nombre or col_serie_nombre == "(Ninguna)" or col_serie_nombre not in df_work.columns:
+        n = len(df_work)
+        return [0.0] * n, [0.0] * n, [1.0] * n
 
-    montos_crc = []
-    montos_usd = []
-    tcs_usados = []
-    cache_tc_fecha = {}
+    vals_orig = _limpiar_monto(df_work[col_serie_nombre])
+    out_crc = []
+    out_usd = []
+    out_tc = []
 
-    for _, row in df_work.iterrows():
+    for idx, (_, row) in enumerate(df_work.iterrows()):
         f_dt = row["_fecha_dt"]
-        m_orig = float(row["_monto_orig"])
+        m_orig = float(vals_orig.iloc[idx])
         mon = row["_moneda"]
         if mon == "USD":
             tc_val = None
@@ -798,27 +817,161 @@ def importar_ingresos_acumulados_por_dia(
                     tc_b, _ = tc_bccr.obtener_tc_bccr(conn, f_dt, tipo_tc="compra")
                     cache_tc_fecha[f_dt] = float(tc_b) if (tc_b and tc_b > 0) else 510.0
                 tc_val = cache_tc_fecha[f_dt]
-            montos_crc.append(round(m_orig * tc_val, 2))
-            montos_usd.append(round(m_orig, 2))
-            tcs_usados.append(tc_val)
+            out_crc.append(round(m_orig * tc_val, 2))
+            out_usd.append(round(m_orig, 2))
+            out_tc.append(tc_val)
         else:
-            montos_crc.append(round(m_orig, 2))
-            montos_usd.append(0.0)
-            tcs_usados.append(1.0)
+            out_crc.append(round(m_orig, 2))
+            out_usd.append(0.0)
+            out_tc.append(1.0)
 
-    df_work["_monto_crc"] = montos_crc
-    df_work["_monto_usd"] = montos_usd
-    df_work["_tc"] = tcs_usados
+    return out_crc, out_usd, out_tc
 
-    if col_cta_ing:
-        df_work["_cta_haber_id"] = (
-            df_work[col_cta_ing]
+
+def importar_movimientos_diarios_multiconcepto(
+    conn,
+    empresa_id,
+    df_raw,
+    col_fecha_sel,
+    col_principal_sel,
+    modo_calculo="Base gravada + IVA 13% calculado (no restar IVA a la base)",
+    col_iva_sel=None,
+    col_desc_sel=None,
+    col_otro_sel=None,
+    col_total_sel=None,
+    cta_cobro_debe_id=None,
+    cta_ingreso_haber_id=None,
+    cta_iva_id=None,
+    cta_descuento_id=None,
+    cta_otro_id=None,
+    lado_otro="Haber",
+    lineas_adicionales=None,
+    tipo_asiento_sel="Ingresos",
+    usuario_crea="Lic. Roy F. Esquivel González",
+    prefijo_concepto="Movimientos acumulados del día",
+    politica_existentes="Reemplazar asientos existentes de esas fechas",
+    tasa_iva_calc=0.13,
+):
+    """
+    Agrupa movimientos del Excel por día (fecha), construye asientos contables
+    tomando la columna seleccionada como base gravada/principal, calculando el IVA
+    (13% por defecto cuando corresponde) sin rebajarlo a la base y sin duplicar totales,
+    valida partida doble y reemplaza o respeta fechas ya registradas.
+    """
+    if df_raw is None or df_raw.empty:
+        return False, "El archivo no contiene filas de datos."
+
+    if not col_fecha_sel or not col_principal_sel:
+        return False, "Debe seleccionar las columnas de Fecha y Monto base / gravado."
+
+    if not cta_cobro_debe_id or not cta_ingreso_haber_id:
+        return False, "Debe seleccionar al menos la cuenta principal del Debe y la cuenta del Haber."
+
+    col_moneda = _detectar_columna(df_raw.columns, ["moneda", "currency", "divisa"])
+    col_tc = _detectar_columna(df_raw.columns, ["tipo_cambio", "tc", "tipocambio", "cambio"])
+    col_cta_fila = _detectar_columna(
+        df_raw.columns,
+        ["codigo_cuenta", "cuenta_contable", "cod_cuenta", "codigo"],
+    )
+
+    df_cat = obtener_catalogo(conn, empresa_id)
+    mapa_cod = {str(r["codigo"]).strip(): int(r["id"]) for _, r in df_cat.iterrows()}
+
+    df_work = df_raw.copy()
+    df_work["_fecha_dt"] = pd.to_datetime(
+        df_work[col_fecha_sel], format="mixed", dayfirst=True, errors="coerce"
+    ).dt.date
+    df_work = df_work[df_work["_fecha_dt"].notna()].copy()
+    if df_work.empty:
+        return False, f"No se encontraron fechas válidas en la columna '{col_fecha_sel}'."
+
+    if col_moneda:
+        df_work["_moneda"] = (
+            df_work[col_moneda]
             .astype(str)
             .str.strip()
-            .apply(lambda c: mapa_cod.get(c, int(cta_haber_default_id)))
+            .str.upper()
+            .apply(lambda m: "USD" if m in {"USD", "DOLARES", "DÓLARES", "$"} else "CRC")
         )
     else:
-        df_work["_cta_haber_id"] = int(cta_haber_default_id)
+        df_work["_moneda"] = "CRC"
+
+    cache_tc_fecha = {}
+    p_crc, p_usd, p_tc = _convertir_serie_a_crc(
+        conn, df_work, col_principal_sel, col_moneda, col_tc, cache_tc_fecha
+    )
+    df_work["_p_crc"] = p_crc
+    df_work["_p_usd"] = p_usd
+    df_work["_tc"] = p_tc
+
+    tiene_col_iva = bool(col_iva_sel and col_iva_sel != "(Ninguna)")
+    if tiene_col_iva:
+        i_crc, i_usd, _ = _convertir_serie_a_crc(
+            conn, df_work, col_iva_sel, col_moneda, col_tc, cache_tc_fecha
+        )
+    else:
+        i_crc, i_usd = [0.0] * len(df_work), [0.0] * len(df_work)
+    df_work["_iva_crc"] = i_crc
+    df_work["_iva_usd"] = i_usd
+
+    if col_desc_sel and col_desc_sel != "(Ninguna)":
+        d_crc, d_usd, _ = _convertir_serie_a_crc(
+            conn, df_work, col_desc_sel, col_moneda, col_tc, cache_tc_fecha
+        )
+    else:
+        d_crc, d_usd = [0.0] * len(df_work), [0.0] * len(df_work)
+    df_work["_desc_crc"] = [abs(x) for x in d_crc]
+    df_work["_desc_usd"] = [abs(x) for x in d_usd]
+
+    if col_otro_sel and col_otro_sel != "(Ninguna)":
+        o_crc, o_usd, _ = _convertir_serie_a_crc(
+            conn, df_work, col_otro_sel, col_moneda, col_tc, cache_tc_fecha
+        )
+    else:
+        o_crc, o_usd = [0.0] * len(df_work), [0.0] * len(df_work)
+    df_work["_otro_crc"] = o_crc
+    df_work["_otro_usd"] = o_usd
+
+    tiene_col_total = bool(col_total_sel and col_total_sel != "(Ninguna)")
+    if tiene_col_total:
+        t_crc, t_usd, _ = _convertir_serie_a_crc(
+            conn, df_work, col_total_sel, col_moneda, col_tc, cache_tc_fecha
+        )
+    else:
+        t_crc, t_usd = [0.0] * len(df_work), [0.0] * len(df_work)
+    df_work["_tot_crc"] = t_crc
+    df_work["_tot_usd"] = t_usd
+
+    if col_cta_fila:
+        df_work["_cta_base_id"] = (
+            df_work[col_cta_fila]
+            .astype(str)
+            .str.strip()
+            .apply(lambda c: mapa_cod.get(c, int(cta_ingreso_haber_id)))
+        )
+    else:
+        df_work["_cta_base_id"] = int(cta_ingreso_haber_id)
+
+    extras_fijos = []
+    for item in lineas_adicionales or []:
+        m_ext = round(float(item.get("monto_crc") or 0.0), 2)
+        c_ext = item.get("cuenta_id")
+        lado_ext = item.get("lado", "Haber")
+        desc_ext = str(item.get("descripcion") or "Ajuste adicional").strip()
+        if m_ext > 0 and c_ext:
+            extras_fijos.append(
+                {
+                    "cuenta_id": int(c_ext),
+                    "monto_crc": m_ext,
+                    "lado": lado_ext,
+                    "descripcion": desc_ext,
+                }
+            )
+
+    fechas_en_archivo = sorted({str(f) for f in df_work["_fecha_dt"].unique()})
+    df_previos = _buscar_asientos_diarios_previos(conn, empresa_id, fechas_en_archivo, tipo_asiento_sel)
+    fechas_previas_set = set(df_previos["fecha"].astype(str).tolist()) if not df_previos.empty else set()
+    modo_reemplazar = politica_existentes.startswith("Reemplazar")
 
     cur = conn.cursor()
     huellas_existentes = {
@@ -829,6 +982,20 @@ def importar_ingresos_acumulados_por_dia(
         ).fetchall()
     }
 
+    asientos_reemplazados = 0
+    if modo_reemplazar and not df_previos.empty:
+        ids_a_borrar = [int(x) for x in df_previos["id"].tolist()]
+        huellas_a_borrar = {
+            r[0]
+            for r in cur.execute(
+                f"SELECT huella_origen FROM asientos_cabecera WHERE id IN ({','.join(['?']*len(ids_a_borrar))}) AND huella_origen IS NOT NULL",
+                ids_a_borrar,
+            ).fetchall()
+        }
+        huellas_existentes -= huellas_a_borrar
+        asientos_reemplazados = _eliminar_asientos_por_ids(conn, ids_a_borrar)
+        conn.commit()
+
     max_num = cur.execute(
         "SELECT COALESCE(MAX(num_asiento), 0) FROM asientos_cabecera WHERE empresa_id = ?",
         (int(empresa_id),),
@@ -838,31 +1005,177 @@ def importar_ingresos_acumulados_por_dia(
     ahora_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     asientos_creados = 0
     asientos_omitidos = 0
-    total_general_crc = 0.0
+    total_general_debe_crc = 0.0
+    errores_dia = []
 
     for fecha_dia, grupo_dia in df_work.groupby("_fecha_dt", sort=True):
-        tot_dia_crc = round(float(grupo_dia["_monto_crc"].sum()), 2)
-        if tot_dia_crc <= 0:
-            continue
-
-        cant_movs = len(grupo_dia)
-        huella = _calcular_huella_diaria(empresa_id, fecha_dia, cta_debe_id, tot_dia_crc, cant_movs)
-        if huella in huellas_existentes:
+        fecha_str = str(fecha_dia)
+        if not modo_reemplazar and fecha_str in fechas_previas_set:
             asientos_omitidos += 1
             continue
 
-        tot_dia_usd = round(float(grupo_dia["_monto_usd"].sum()), 2)
-        tc_prom = round(float(grupo_dia["_tc"].mean()), 4)
-        periodo_str = fecha_dia.strftime("%Y-%m")
-        mon_cab = (
-            "USD"
-            if tot_dia_usd > 0 and tot_dia_usd == round(float(grupo_dia["_monto_orig"].sum()), 2)
-            else "CRC"
-        )
+        cant_movs = len(grupo_dia)
+        base_gravada = round(float(grupo_dia["_p_crc"].sum()), 2)
+        tot_iva_col = round(float(grupo_dia["_iva_crc"].sum()), 2)
+        tot_desc = round(float(grupo_dia["_desc_crc"].sum()), 2)
+        tot_otro = round(float(grupo_dia["_otro_crc"].sum()), 2)
+        tot_col_total = round(float(grupo_dia["_tot_crc"].sum()), 2)
 
-        concepto_dia = f"{prefijo_concepto} {fecha_dia} ({cant_movs} mov. consolidados)"
-        if tot_dia_usd > 0:
-            concepto_dia += f" [Incluye USD $ {tot_dia_usd:,.2f}]"
+        tot_usd_ref = round(
+            float(
+                (
+                    grupo_dia["_tot_usd"]
+                    if tiene_col_total
+                    else (grupo_dia["_p_usd"] + grupo_dia["_iva_usd"] + grupo_dia["_otro_usd"])
+                ).sum()
+            ),
+            2,
+        )
+        tc_prom = round(float(grupo_dia["_tc"].mean()), 4)
+
+        if (
+            base_gravada == 0
+            and tot_iva_col == 0
+            and tot_desc == 0
+            and tot_otro == 0
+            and tot_col_total == 0
+            and not extras_fijos
+        ):
+            continue
+
+        lineas_debe = []
+        lineas_haber = []
+
+        if modo_calculo.startswith("Base gravada + IVA 13% calculado"):
+            tot_iva = (
+                tot_iva_col
+                if (tiene_col_iva and tot_iva_col > 0)
+                else round(base_gravada * float(tasa_iva_calc), 2)
+            )
+            if tot_iva > 0 and not cta_iva_id:
+                errores_dia.append(f"Día {fecha_dia}: hay IVA por ₡ {tot_iva:,.2f} pero no seleccionó cuenta de IVA.")
+                continue
+            if tot_desc > 0 and not cta_descuento_id:
+                errores_dia.append(f"Día {fecha_dia}: hay descuentos por ₡ {tot_desc:,.2f} pero no seleccionó cuenta de Descuentos.")
+                continue
+
+            total_debe = round(base_gravada + tot_iva - tot_desc, 2)
+
+            if total_debe > 0:
+                lineas_debe.append((int(cta_cobro_debe_id), total_debe, tot_usd_ref, "Total cobrado/gravado + IVA"))
+            if tot_desc > 0 and cta_descuento_id:
+                lineas_debe.append((int(cta_descuento_id), tot_desc, 0.0, "Descuento"))
+
+            if base_gravada > 0:
+                for cta_b_id, sub_b in grupo_dia.groupby("_cta_base_id"):
+                    m_b = round(float(sub_b["_p_crc"].sum()), 2)
+                    if m_b > 0:
+                        lineas_haber.append((int(cta_b_id), m_b, 0.0, "Base gravada"))
+
+            if tot_iva > 0 and cta_iva_id:
+                lineas_haber.append((int(cta_iva_id), tot_iva, 0.0, "IVA 13%"))
+
+        elif modo_calculo.startswith("Desglosado: Venta/Base sin IVA"):
+            tot_iva = tot_iva_col
+            if tot_iva > 0 and not cta_iva_id:
+                errores_dia.append(f"Día {fecha_dia}: hay IVA por ₡ {tot_iva:,.2f} pero no seleccionó cuenta de IVA.")
+                continue
+            if tot_desc > 0 and not cta_descuento_id:
+                errores_dia.append(f"Día {fecha_dia}: hay descuentos por ₡ {tot_desc:,.2f} pero no seleccionó cuenta de Descuentos.")
+                continue
+
+            total_debe = round(base_gravada + tot_iva - tot_desc, 2)
+            if total_debe > 0:
+                lineas_debe.append((int(cta_cobro_debe_id), total_debe, tot_usd_ref, "Total a cobrar/recibir"))
+            if tot_desc > 0 and cta_descuento_id:
+                lineas_debe.append((int(cta_descuento_id), tot_desc, 0.0, "Descuento"))
+            if base_gravada > 0:
+                for cta_b_id, sub_b in grupo_dia.groupby("_cta_base_id"):
+                    m_b = round(float(sub_b["_p_crc"].sum()), 2)
+                    if m_b > 0:
+                        lineas_haber.append((int(cta_b_id), m_b, 0.0, "Venta/Base sin IVA"))
+            if tot_iva > 0 and cta_iva_id:
+                lineas_haber.append((int(cta_iva_id), tot_iva, 0.0, "IVA"))
+
+        else:
+            tot_iva = 0.0
+            if tot_desc > 0 and not cta_descuento_id:
+                errores_dia.append(f"Día {fecha_dia}: hay descuentos por ₡ {tot_desc:,.2f} pero no seleccionó cuenta de Descuentos.")
+                continue
+            total_debe = round(base_gravada - tot_desc, 2)
+            if total_debe > 0:
+                lineas_debe.append((int(cta_cobro_debe_id), total_debe, tot_usd_ref, "Base sin IVA"))
+            if tot_desc > 0 and cta_descuento_id:
+                lineas_debe.append((int(cta_descuento_id), tot_desc, 0.0, "Descuento"))
+            if base_gravada > 0:
+                for cta_b_id, sub_b in grupo_dia.groupby("_cta_base_id"):
+                    m_b = round(float(sub_b["_p_crc"].sum()), 2)
+                    if m_b > 0:
+                        lineas_haber.append((int(cta_b_id), m_b, 0.0, "Base"))
+
+        if abs(tot_otro) > 0:
+            if not cta_otro_id:
+                errores_dia.append(f"Día {fecha_dia}: hay otro movimiento por ₡ {tot_otro:,.2f} pero no seleccionó cuenta.")
+                continue
+            m_o_abs = round(abs(tot_otro), 2)
+            if lado_otro == "Debe":
+                lineas_debe.append((int(cta_otro_id), m_o_abs, 0.0, "Otro movimiento"))
+            else:
+                lineas_haber.append((int(cta_otro_id), m_o_abs, 0.0, "Otro movimiento"))
+
+        for ext in extras_fijos:
+            if ext["lado"] == "Debe":
+                lineas_debe.append((ext["cuenta_id"], ext["monto_crc"], 0.0, ext["descripcion"]))
+            else:
+                lineas_haber.append((ext["cuenta_id"], ext["monto_crc"], 0.0, ext["descripcion"]))
+
+        suma_d = round(sum(x[1] for x in lineas_debe), 2)
+        suma_h = round(sum(x[1] for x in lineas_haber), 2)
+
+        if abs(suma_d - suma_h) >= 0.02:
+            errores_dia.append(
+                f"Día {fecha_dia}: descuadrado (Debe ₡ {suma_d:,.2f} vs Haber ₡ {suma_h:,.2f}). Revise cuentas/montos."
+            )
+            continue
+
+        if abs(suma_d - suma_h) > 0 and lineas_haber:
+            c_u, m_u, u_u, e_u = lineas_haber[-1]
+            lineas_haber[-1] = (c_u, round(m_u + (suma_d - suma_h), 2), u_u, e_u)
+            suma_h = round(sum(x[1] for x in lineas_haber), 2)
+
+        comp_huella = {
+            "movs": cant_movs,
+            "debe": suma_d,
+            "haber": suma_h,
+            "iva": tot_iva,
+            "desc": tot_desc,
+            "otro": tot_otro,
+            "lineas_d": [(x[0], x[1]) for x in lineas_debe],
+            "lineas_h": [(x[0], x[1]) for x in lineas_haber],
+        }
+        huella = _calcular_huella_diaria_detallada(empresa_id, fecha_dia, comp_huella)
+        if not modo_reemplazar and huella in huellas_existentes:
+            asientos_omitidos += 1
+            continue
+
+        periodo_str = fecha_dia.strftime("%Y-%m")
+        mon_cab = "USD" if tot_usd_ref > 0 else "CRC"
+
+        detalles_texto = []
+        if tot_iva > 0:
+            detalles_texto.append(f"IVA ₡ {tot_iva:,.2f}")
+        if tot_desc > 0:
+            detalles_texto.append(f"Desc. ₡ {tot_desc:,.2f}")
+        if abs(tot_otro) > 0:
+            detalles_texto.append(f"Otro ₡ {tot_otro:,.2f}")
+        for ext in extras_fijos:
+            detalles_texto.append(f"{ext['descripcion']} ₡ {ext['monto_crc']:,.2f}")
+        if tot_usd_ref > 0:
+            detalles_texto.append(f"Ref. USD $ {tot_usd_ref:,.2f}")
+
+        concepto_dia = f"{prefijo_concepto} {fecha_dia} ({cant_movs} mov.)"
+        if detalles_texto:
+            concepto_dia += " [" + " | ".join(detalles_texto) + "]"
 
         cur.execute(
             """
@@ -876,14 +1189,14 @@ def importar_ingresos_acumulados_por_dia(
             (
                 int(empresa_id),
                 sig_num,
-                str(fecha_dia),
+                fecha_str,
                 periodo_str,
                 concepto_dia,
-                "Ingresos",
+                tipo_asiento_sel,
                 ahora_str,
-                str(fecha_dia),
+                fecha_str,
                 "Consolidado Diario",
-                f"ING-{fecha_dia.strftime('%Y%m%d')}",
+                f"MOV-{fecha_dia.strftime('%Y%m%d')}",
                 "",
                 str(usuario_crea).strip(),
                 mon_cab,
@@ -894,29 +1207,14 @@ def importar_ingresos_acumulados_por_dia(
         )
         asiento_id = cur.lastrowid
 
-        cur.execute(
-            """
-            INSERT INTO asientos_detalle (
-                asiento_id, cuenta_id, debe, haber, conciliado,
-                moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado
-            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
-            """,
-            (
-                asiento_id,
-                int(cta_debe_id),
-                tot_dia_crc,
-                0.0,
-                mon_cab,
-                tot_dia_usd,
-                0.0,
-                tc_prom,
-            ),
-        )
+        agg_debe = {}
+        for c_id, m_c, m_u, _ in lineas_debe:
+            agg_debe.setdefault(c_id, [0.0, 0.0])
+            agg_debe[c_id][0] = round(agg_debe[c_id][0] + m_c, 2)
+            agg_debe[c_id][1] = round(agg_debe[c_id][1] + m_u, 2)
 
-        for cta_h_id, sub_h in grupo_dia.groupby("_cta_haber_id"):
-            m_h_crc = round(float(sub_h["_monto_crc"].sum()), 2)
-            m_h_usd = round(float(sub_h["_monto_usd"].sum()), 2)
-            if m_h_crc > 0:
+        for c_id, (m_c, m_u) in agg_debe.items():
+            if m_c > 0:
                 cur.execute(
                     """
                     INSERT INTO asientos_detalle (
@@ -924,38 +1222,60 @@ def importar_ingresos_acumulados_por_dia(
                         moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado
                     ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
                     """,
-                    (
-                        asiento_id,
-                        int(cta_h_id),
-                        0.0,
-                        m_h_crc,
-                        mon_cab,
-                        0.0,
-                        m_h_usd,
-                        tc_prom,
-                    ),
+                    (asiento_id, int(c_id), m_c, 0.0, mon_cab, m_u, 0.0, tc_prom),
+                )
+
+        agg_haber = {}
+        for c_id, m_c, m_u, _ in lineas_haber:
+            agg_haber.setdefault(c_id, [0.0, 0.0])
+            agg_haber[c_id][0] = round(agg_haber[c_id][0] + m_c, 2)
+            agg_haber[c_id][1] = round(agg_haber[c_id][1] + m_u, 2)
+
+        for c_id, (m_c, m_u) in agg_haber.items():
+            if m_c > 0:
+                cur.execute(
+                    """
+                    INSERT INTO asientos_detalle (
+                        asiento_id, cuenta_id, debe, haber, conciliado,
+                        moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado
+                    ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+                    """,
+                    (asiento_id, int(c_id), 0.0, m_c, mon_cab, 0.0, m_u, tc_prom),
                 )
 
         huellas_existentes.add(huella)
         sig_num += 1
         asientos_creados += 1
-        total_general_crc = round(total_general_crc + tot_dia_crc, 2)
+        total_general_debe_crc = round(total_general_debe_crc + suma_d, 2)
+
+    if asientos_creados > 0 or asientos_reemplazados > 0:
+        guardar_y_sincronizar(conn)
+
+    if asientos_creados == 0 and errores_dia:
+        return False, "No se contabilizaron asientos. Detalles: " + " ; ".join(errores_dia)
 
     if asientos_creados == 0 and asientos_omitidos > 0:
         return (
             False,
-            f"No se crearon asientos nuevos: los {asientos_omitidos} día(s) del archivo ya estaban contabilizados (evitando duplicados).",
+            f"No se crearon asientos nuevos: los {asientos_omitidos} día(s) del archivo ya estaban contabilizados y se omitieron.",
         )
 
     if asientos_creados == 0:
-        return False, "No se generaron asientos diarios."
+        return False, "No se generaron asientos diarios con los datos seleccionados."
 
-    guardar_y_sincronizar(conn)
-    msg_dup = f" ({asientos_omitidos} día(s) ya existían y se omitieron para evitar duplicados)." if asientos_omitidos > 0 else "."
-    return (
-        True,
-        f"Se registraron {asientos_creados} asiento(s) diario(s) nuevos por ₡ {total_general_crc:,.2f}{msg_dup}",
-    )
+    partes_msg = [
+        f"Se registraron {asientos_creados} asiento(s) diario(s) por ₡ {total_general_debe_crc:,.2f}."
+    ]
+    if asientos_reemplazados > 0:
+        partes_msg.append(
+            f"Se reemplazaron {asientos_reemplazados} asiento(s) previo(s) de fechas ya cargadas anteriormente."
+        )
+    if asientos_omitidos > 0:
+        partes_msg.append(f"Se omitieron {asientos_omitidos} día(s) ya registrados.")
+    if errores_dia:
+        partes_msg.append("Días con advertencias: " + " ; ".join(errores_dia))
+
+    return True, " ".join(partes_msg)
 
 
 # ==========================================
@@ -1730,130 +2050,29 @@ elif menu == "💰 Saldos Iniciales":
 
 
 # ==========================================
-# 3. MÓDULO: ASIENTOS CONTABLES (LIBRO DIARIO)
+# 3. MÓDULO: ASIENTOS CONTABLES (SUBMENÚS SEPARADOS)
 # ==========================================
 elif menu == "📝 Asientos Contables":
     if not empresa_id:
         st.info("Seleccione una empresa en el panel izquierdo.")
     else:
-        tab_reg, tab_cons = st.tabs(["✍️ Registrar Nuevo Asiento", "📖 Consultar Libro Diario"])
+        submenu_asientos = st.radio(
+            "📂 Submenú de Asientos Contables:",
+            [
+                "✍️ Digitar Asiento Individual",
+                "📥 Contabilización Masiva por Día (Excel)",
+                "📖 Consulta del Libro Diario",
+            ],
+            horizontal=True,
+            key="submenu_asientos_contables",
+        )
+        st.divider()
 
-        with tab_reg:
-            with st.expander("📥 Importar Ingresos Acumulados por Día (Excel de otro sistema)", expanded=False):
-                st.caption(
-                    "Sube el archivo de ingresos del otro sistema: valida que corresponda al cliente activo, "
-                    "evita duplicar días ya registrados, agrupa por **fecha (día)** y contabiliza."
-                )
-                df_cat_ing = obtener_catalogo(conn, empresa_id)
-                df_mov_ing = df_cat_ing[df_cat_ing["acepta_movimiento"] == 1].copy()
-
-                if not df_mov_ing.empty:
-                    opc_mov_ing = {
-                        f"{r['codigo']} - {r['nombre']} ({r['tipo']})": int(r["id"])
-                        for _, r in df_mov_ing.iterrows()
-                    }
-                    ctas_ing_filtro = df_mov_ing[
-                        df_mov_ing["tipo"].str.upper().str.contains("INGRESO")
-                        | df_mov_ing["codigo"].astype(str).str.startswith("4")
-                    ]
-                    opc_haber_ing = (
-                        {
-                            f"{r['codigo']} - {r['nombre']}": int(r["id"])
-                            for _, r in ctas_ing_filtro.iterrows()
-                        }
-                        if not ctas_ing_filtro.empty
-                        else opc_mov_ing
-                    )
-
-                    ic1, ic2, ic3 = st.columns(3)
-                    cta_debe_ing_lbl = ic1.selectbox(
-                        "Cuenta que recibe el ingreso (Debe - Caja/Banco/CxC):",
-                        list(opc_mov_ing.keys()),
-                        key="ing_dia_cta_debe",
-                    )
-                    cta_haber_ing_lbl = ic2.selectbox(
-                        "Cuenta de Ingreso por defecto (Haber):",
-                        list(opc_haber_ing.keys()),
-                        key="ing_dia_cta_haber",
-                    )
-                    prefijo_ing = ic3.text_input(
-                        "Descripción / Prefijo diario:",
-                        value="Ingresos acumulados del día",
-                        key="ing_dia_prefijo",
-                    )
-
-                    archivo_ing_dia = st.file_uploader(
-                        "Seleccionar archivo de ingresos (.xls, .xlsx o .csv)",
-                        type=["xls", "xlsx", "csv"],
-                        key="up_ingresos_acumulados_dia",
-                    )
-                    if archivo_ing_dia is not None:
-                        try:
-                            df_crudo_ing = _leer_archivo_ingresos(archivo_ing_dia)
-
-                            coincide_cli, nom_arch_cli, msg_cli = _verificar_cliente_en_archivo(
-                                df_crudo_ing, empresa_info
-                            )
-                            permitir_contabilizar = True
-                            if coincide_cli is True:
-                                st.success(f"✅ Verificación de cliente correcta: {msg_cli}")
-                            elif coincide_cli is False:
-                                st.error(
-                                    f"⛔ ALERTA DE CLIENTE DIFERENTE: {msg_cli} "
-                                    f"Verifique que no esté subiendo el archivo de otro cliente."
-                                )
-                                permitir_contabilizar = st.checkbox(
-                                    "Confirmo bajo mi responsabilidad que este archivo corresponde a la empresa activa",
-                                    key="forzar_cliente_diferente_ing",
-                                )
-                            else:
-                                st.info(f"ℹ️ {msg_cli}")
-
-                            df_ing_prev = _normalizar_tabla_ingresos(df_crudo_ing)
-                            st.dataframe(df_ing_prev.head(8), use_container_width=True, hide_index=True)
-
-                            cols_disp = list(df_ing_prev.columns)
-                            fec_auto = _detectar_columna_fecha_automatica(df_ing_prev)
-                            mto_auto = _detectar_columna_monto_automatica(df_ing_prev, excluir_col=fec_auto)
-
-                            sc1, sc2 = st.columns(2)
-                            col_fec_elegida = sc1.selectbox(
-                                "Columna de Fecha:",
-                                cols_disp,
-                                index=cols_disp.index(fec_auto) if fec_auto in cols_disp else 0,
-                                key="ing_dia_col_fecha",
-                            )
-                            idx_mto = cols_disp.index(mto_auto) if mto_auto in cols_disp else min(1, len(cols_disp) - 1)
-                            col_mto_elegida = sc2.selectbox(
-                                "Columna de Monto a Acumular:",
-                                cols_disp,
-                                index=idx_mto,
-                                key="ing_dia_col_monto",
-                            )
-
-                            if st.button(
-                                "⚡ Acumular por Día y Contabilizar Ingresos",
-                                type="primary",
-                                disabled=not permitir_contabilizar,
-                                key="btn_ing_dia",
-                            ):
-                                ok_i, msg_i = importar_ingresos_acumulados_por_dia(
-                                    conn,
-                                    empresa_id,
-                                    df_ing_prev,
-                                    cta_debe_id=opc_mov_ing[cta_debe_ing_lbl],
-                                    cta_haber_default_id=opc_haber_ing[cta_haber_ing_lbl],
-                                    col_fecha_sel=col_fec_elegida,
-                                    col_monto_sel=col_mto_elegida,
-                                    prefijo_concepto=prefijo_ing,
-                                )
-                                if ok_i:
-                                    st.success(msg_i)
-                                    st.rerun()
-                                else:
-                                    st.error(msg_i)
-                        except Exception as e:
-                            st.error(f"Error al leer el archivo de ingresos: {e}")
+        # ------------------------------------------
+        # SUBMENÚ 1: DIGITAR ASIENTO INDIVIDUAL
+        # ------------------------------------------
+        if submenu_asientos == "✍️ Digitar Asiento Individual":
+            st.subheader("✍️ Digitar Asiento Individual / Manual")
 
             with st.expander("➕ Crear Cuenta Rápida (sin ir a Catálogo de Cuentas)", expanded=False):
                 with st.form("form_cuenta_rapida_asiento", clear_on_submit=True):
@@ -1963,7 +2182,7 @@ elif menu == "📝 Asientos Contables":
 
                 concepto = st.text_input(
                     "Concepto / Descripción General *",
-                    placeholder="Ej: Pago de factura en USD convertida a colones según TC BCCR",
+                    placeholder="Ej: Venta con IVA y descuento o pago de factura en USD convertida a colones",
                 )
 
                 c5, c6, c7 = st.columns(3)
@@ -2117,8 +2336,317 @@ elif menu == "📝 Asientos Contables":
                         )
                         st.rerun()
 
-        with tab_cons:
-            st.subheader(f"Consulta de Asientos Registrados — {empresa_info['razon_social']}")
+        # ------------------------------------------
+        # SUBMENÚ 2: CONTABILIZACIÓN MASIVA POR DÍA (EXCEL)
+        # ------------------------------------------
+        elif submenu_asientos == "📥 Contabilización Masiva por Día (Excel)":
+            st.subheader("📥 Contabilización Masiva por Día desde Excel")
+            st.caption(
+                "Sube el Excel del otro sistema: verifica el cliente, agrupa por **fecha (día)**, "
+                "toma la columna de base/gravado sin restarle el IVA, calcula el **13% de IVA** "
+                "(o usa la columna de IVA si existe), registra descuentos y otros movimientos, "
+                "valida partida doble y avisa si las fechas ya fueron bajadas antes para reemplazarlas sin duplicados."
+            )
+            df_cat_ing = obtener_catalogo(conn, empresa_id)
+            df_mov_ing = df_cat_ing[df_cat_ing["acepta_movimiento"] == 1].copy()
+
+            if df_mov_ing.empty:
+                st.warning("Configure primero al menos una cuenta de movimiento en el catálogo.")
+            else:
+                opc_todas_mov = {
+                    f"{r['codigo']} - {r['nombre']} ({r['tipo']})": int(r["id"])
+                    for _, r in df_mov_ing.iterrows()
+                }
+                ctas_ing_filtro = df_mov_ing[
+                    df_mov_ing["tipo"].str.upper().str.contains("INGRESO")
+                    | df_mov_ing["codigo"].astype(str).str.startswith("4")
+                ]
+                opc_haber_base = (
+                    {
+                        f"{r['codigo']} - {r['nombre']}": int(r["id"])
+                        for _, r in ctas_ing_filtro.iterrows()
+                    }
+                    if not ctas_ing_filtro.empty
+                    else opc_todas_mov
+                )
+
+                ic1, ic2, ic3, ic4 = st.columns(4)
+                tipo_as_imp = ic1.selectbox(
+                    "Tipo de Asiento:",
+                    ["Ingresos", "Diario", "Egresos", "Ajuste"],
+                    key="imp_dia_tipo_asiento",
+                )
+                cta_debe_imp_lbl = ic2.selectbox(
+                    "Cuenta Principal al Debe (Caja/Banco/CxC):",
+                    list(opc_todas_mov.keys()),
+                    key="imp_dia_cta_debe",
+                )
+                cta_haber_imp_lbl = ic3.selectbox(
+                    "Cuenta Base / Venta Gravada (Haber):",
+                    list(opc_haber_base.keys()),
+                    key="imp_dia_cta_haber",
+                )
+                prefijo_imp = ic4.text_input(
+                    "Descripción / Prefijo diario:",
+                    value="Movimientos acumulados del día",
+                    key="imp_dia_prefijo",
+                )
+
+                archivo_imp_dia = st.file_uploader(
+                    "Seleccionar archivo de movimientos (.xls, .xlsx o .csv)",
+                    type=["xls", "xlsx", "csv"],
+                    key="up_movimientos_acumulados_dia",
+                )
+                if archivo_imp_dia is not None:
+                    try:
+                        df_crudo_imp = _leer_archivo_ingresos(archivo_imp_dia)
+
+                        coincide_cli, nom_arch_cli, msg_cli = _verificar_cliente_en_archivo(
+                            df_crudo_imp, empresa_info
+                        )
+                        permitir_contabilizar = True
+                        if coincide_cli is True:
+                            st.success(f"✅ Verificación de cliente correcta: {msg_cli}")
+                        elif coincide_cli is False:
+                            st.error(
+                                f"⛔ ALERTA DE CLIENTE DIFERENTE: {msg_cli} "
+                                f"Verifique que no esté subiendo el archivo de otro cliente."
+                            )
+                            permitir_contabilizar = st.checkbox(
+                                "Confirmo bajo mi responsabilidad que este archivo corresponde a la empresa activa",
+                                key="forzar_cliente_diferente_imp",
+                            )
+                        else:
+                            st.info(f"ℹ️ {msg_cli}")
+
+                        df_imp_prev = _normalizar_tabla_ingresos(df_crudo_imp)
+                        st.dataframe(df_imp_prev.head(8), use_container_width=True, hide_index=True)
+
+                        cols_disp = list(df_imp_prev.columns)
+                        cols_opcionales = ["(Ninguna)"] + cols_disp
+
+                        fec_auto = _detectar_columna_fecha_automatica(df_imp_prev)
+                        iva_auto = _detectar_columna(cols_disp, ["iva", "impuesto", "imp", "tax"])
+                        desc_auto = _detectar_columna(cols_disp, ["descuento", "desc", "rebaja", "discount"])
+                        otro_auto = _detectar_columna(cols_disp, ["otro", "cargo", "propina", "retencion", "retención", "ajuste"])
+                        base_auto = _detectar_columna_monto_automatica(df_imp_prev, excluir_col=fec_auto)
+
+                        st.markdown("**1. Columnas del Excel y criterio de cálculo**")
+                        sc1, sc2, sc3, sc4 = st.columns(4)
+                        col_fec_elegida = sc1.selectbox(
+                            "Columna de Fecha:",
+                            cols_disp,
+                            index=cols_disp.index(fec_auto) if fec_auto in cols_disp else 0,
+                            key="imp_dia_col_fecha",
+                        )
+                        idx_mto = cols_disp.index(base_auto) if base_auto in cols_disp else min(1, len(cols_disp) - 1)
+                        col_mto_elegida = sc2.selectbox(
+                            "Columna Base / Total Gravado (sin IVA):",
+                            cols_disp,
+                            index=idx_mto,
+                            key="imp_dia_col_monto",
+                        )
+                        modo_calc_elegido = sc3.selectbox(
+                            "Criterio de cálculo:",
+                            [
+                                "Base gravada + IVA 13% calculado (no restar IVA a la base)",
+                                "Desglosado: Venta/Base sin IVA + columna IVA",
+                                "Solo base sin IVA (0%)",
+                            ],
+                            key="imp_dia_modo_calc",
+                        )
+                        tasa_iva_pct = sc4.number_input(
+                            "Tasa IVA (%):",
+                            min_value=0.0,
+                            max_value=100.0,
+                            value=13.0,
+                            step=0.5,
+                            key="imp_dia_tasa_iva",
+                        )
+
+                        st.markdown("**2. Columnas opcionales (IVA, Descuentos, Otros movimientos) y sus cuentas**")
+                        oc1, oc2, oc3 = st.columns(3)
+                        col_iva_elegida = oc1.selectbox(
+                            "Columna de IVA / Impuesto (si ya viene en Excel):",
+                            cols_opcionales,
+                            index=cols_opcionales.index(iva_auto) if iva_auto in cols_opcionales else 0,
+                            key="imp_dia_col_iva",
+                        )
+                        col_desc_elegida = oc2.selectbox(
+                            "Columna de Descuento (opcional):",
+                            cols_opcionales,
+                            index=cols_opcionales.index(desc_auto) if desc_auto in cols_opcionales else 0,
+                            key="imp_dia_col_desc",
+                        )
+                        col_otro_elegida = oc3.selectbox(
+                            "Columna de Otro Movimiento (opcional):",
+                            cols_opcionales,
+                            index=cols_opcionales.index(otro_auto) if otro_auto in cols_opcionales else 0,
+                            key="imp_dia_col_otro",
+                        )
+
+                        lista_ctas_sel = list(opc_todas_mov.keys())
+                        ct1, ct2, ct3 = st.columns(3)
+                        cta_iva_lbl = ct1.selectbox(
+                            "Cuenta Contable para IVA:",
+                            lista_ctas_sel,
+                            key="imp_dia_cta_iva",
+                        )
+                        cta_desc_lbl = ct2.selectbox(
+                            "Cuenta Contable para Descuentos:",
+                            lista_ctas_sel,
+                            key="imp_dia_cta_desc",
+                        )
+                        cta_otro_lbl = ct3.selectbox(
+                            "Cuenta Contable para Otro Movimiento:",
+                            lista_ctas_sel,
+                            key="imp_dia_cta_otro",
+                        )
+                        lado_otro_sel = st.radio(
+                            "Lado contable de 'Otro Movimiento':",
+                            ["Haber", "Debe"],
+                            horizontal=True,
+                            key="imp_dia_lado_otro",
+                        )
+
+                        st.markdown("**3. Otros movimientos o ajustes adicionales por día (opcional)**")
+                        if "extras_imp_dia_df" not in st.session_state:
+                            st.session_state["extras_imp_dia_df"] = pd.DataFrame(
+                                columns=["Descripción", "Cuenta", "Lado", "Monto (₡)"]
+                            )
+
+                        df_prev_ext = st.session_state["extras_imp_dia_df"].copy()
+                        df_prev_ext["Cuenta"] = df_prev_ext["Cuenta"].apply(
+                            lambda x: x if x in lista_ctas_sel else lista_ctas_sel[0]
+                        )
+                        df_prev_ext["Lado"] = df_prev_ext["Lado"].apply(
+                            lambda x: x if x in ["Debe", "Haber"] else "Haber"
+                        )
+                        df_prev_ext["Monto (₡)"] = pd.to_numeric(
+                            df_prev_ext["Monto (₡)"], errors="coerce"
+                        ).fillna(0.0)
+
+                        df_ext_edit = st.data_editor(
+                            df_prev_ext,
+                            num_rows="dynamic",
+                            use_container_width=True,
+                            hide_index=True,
+                            column_config={
+                                "Descripción": st.column_config.TextColumn("Descripción del movimiento"),
+                                "Cuenta": st.column_config.SelectboxColumn("Cuenta Contable", options=lista_ctas_sel),
+                                "Lado": st.column_config.SelectboxColumn("Debe / Haber", options=["Debe", "Haber"]),
+                                "Monto (₡)": st.column_config.NumberColumn("Monto por día (₡)", min_value=0.0, format="%.2f"),
+                            },
+                            key="editor_extras_imp_dia",
+                        )
+
+                        lineas_ext_payload = []
+                        for _, r_ext in df_ext_edit.iterrows():
+                            m_ext_val = float(r_ext.get("Monto (₡)") or 0.0)
+                            c_ext_lbl = r_ext.get("Cuenta")
+                            if m_ext_val > 0 and c_ext_lbl in opc_todas_mov:
+                                lineas_ext_payload.append(
+                                    {
+                                        "descripcion": str(r_ext.get("Descripción") or "Movimiento adicional").strip(),
+                                        "cuenta_id": opc_todas_mov[c_ext_lbl],
+                                        "lado": r_ext.get("Lado") or "Haber",
+                                        "monto_crc": m_ext_val,
+                                    }
+                                )
+
+                        fechas_detectadas = (
+                            pd.to_datetime(
+                                df_imp_prev[col_fec_elegida], format="mixed", dayfirst=True, errors="coerce"
+                            )
+                            .dt.date.dropna()
+                            .unique()
+                            .tolist()
+                        )
+                        df_previos_archivo = _buscar_asientos_diarios_previos(
+                            conn, empresa_id, fechas_detectadas, tipo_as_imp
+                        )
+
+                        politica_sel = "Reemplazar asientos existentes de esas fechas"
+                        confirmar_reemplazo = True
+
+                        if not df_previos_archivo.empty:
+                            fechas_ya = sorted(df_previos_archivo["fecha"].astype(str).unique().tolist())
+                            st.warning(
+                                f"⚠️ **Advertencia — Registros ya bajados anteriormente:** "
+                                f"Las transacciones/datos correspondientes a la(s) fecha(s) **{', '.join(fechas_ya)}** "
+                                f"({len(df_previos_archivo)} asiento(s) diario(s)) ya fueron bajados y contabilizados en su oportunidad. "
+                                f"Si continúa con el reemplazo, **reemplazarán a los asientos anteriores** de esas fechas para aplicar las modificaciones correctamente."
+                            )
+                            st.dataframe(
+                                df_previos_archivo[["num_asiento", "fecha", "tipo_asiento", "concepto", "monto_debe"]].rename(
+                                    columns={
+                                        "num_asiento": "N° Asiento",
+                                        "fecha": "Fecha",
+                                        "tipo_asiento": "Tipo",
+                                        "concepto": "Concepto Anterior",
+                                        "monto_debe": "Monto Anterior (₡)",
+                                    }
+                                ),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                            politica_sel = st.radio(
+                                "¿Cómo desea proceder con las fechas ya registradas?",
+                                [
+                                    "Reemplazar asientos existentes de esas fechas",
+                                    "Omitir fechas ya registradas (solo importar nuevas)",
+                                ],
+                                key="politica_reemplazo_imp_dia",
+                            )
+                            if politica_sel.startswith("Reemplazar"):
+                                confirmar_reemplazo = st.checkbox(
+                                    "Entiendo que los datos ya fueron bajados antes y confirmo reemplazar los asientos anteriores de esas fechas",
+                                    value=True,
+                                    key="conf_reemplazo_imp_dia",
+                                )
+
+                        if st.button(
+                            "⚡ Acumular por Día y Contabilizar Asientos",
+                            type="primary",
+                            disabled=not (permitir_contabilizar and confirmar_reemplazo),
+                            key="btn_imp_dia_multiconcepto",
+                        ):
+                            ok_i, msg_i = importar_movimientos_diarios_multiconcepto(
+                                conn,
+                                empresa_id,
+                                df_imp_prev,
+                                col_fecha_sel=col_fec_elegida,
+                                col_principal_sel=col_mto_elegida,
+                                modo_calculo=modo_calc_elegido,
+                                col_iva_sel=col_iva_elegida,
+                                col_desc_sel=col_desc_elegida,
+                                col_otro_sel=col_otro_elegida,
+                                col_total_sel="(Ninguna)",
+                                cta_cobro_debe_id=opc_todas_mov[cta_debe_imp_lbl],
+                                cta_ingreso_haber_id=opc_haber_base[cta_haber_imp_lbl],
+                                cta_iva_id=opc_todas_mov[cta_iva_lbl],
+                                cta_descuento_id=opc_todas_mov[cta_desc_lbl],
+                                cta_otro_id=opc_todas_mov[cta_otro_lbl],
+                                lado_otro=lado_otro_sel,
+                                lineas_adicionales=lineas_ext_payload,
+                                tipo_asiento_sel=tipo_as_imp,
+                                prefijo_concepto=prefijo_imp,
+                                politica_existentes=politica_sel,
+                                tasa_iva_calc=float(tasa_iva_pct) / 100.0,
+                            )
+                            if ok_i:
+                                st.success(msg_i)
+                                st.rerun()
+                            else:
+                                st.error(msg_i)
+                    except Exception as e:
+                        st.error(f"Error al leer el archivo de movimientos: {e}")
+
+        # ------------------------------------------
+        # SUBMENÚ 3: CONSULTA DEL LIBRO DIARIO
+        # ------------------------------------------
+        elif submenu_asientos == "📖 Consulta del Libro Diario":
+            st.subheader(f"📖 Consulta del Libro Diario — {empresa_info['razon_social']}")
             f1, f2 = st.columns(2)
             f_desde = f1.date_input("Desde", value=datetime.date(datetime.date.today().year, 1, 1), key="ld_desde")
             f_hasta = f2.date_input("Hasta", value=datetime.date.today(), key="ld_hasta")
@@ -2197,10 +2725,54 @@ elif menu == "📝 Asientos Contables":
                     )
 
                 st.divider()
-                st.dataframe(df_asientos.drop(columns=["id"]), use_container_width=True, hide_index=True)
+                st.markdown("#### 🗑️ Asientos del Diario (Selección Múltiple para Borrar)")
+                st.caption("Marque la casilla **Borrar** en los asientos que desee eliminar de forma masiva.")
 
+                df_tabla_diario = df_asientos.copy()
+                df_tabla_diario.insert(0, "Borrar", False)
+
+                df_diario_editado = st.data_editor(
+                    df_tabla_diario,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=[
+                        "id",
+                        "Asiento",
+                        "Fecha",
+                        "Tipo",
+                        "Moneda Dig.",
+                        "TC BCCR",
+                        "Comprobante",
+                        "Concepto",
+                        "Total Debe (₡)",
+                        "Total Haber (₡)",
+                    ],
+                    column_config={
+                        "Borrar": st.column_config.CheckboxColumn("Borrar", default=False),
+                        "id": None,
+                    },
+                    key="editor_borrado_masivo_diario",
+                )
+
+                ids_marcados = [
+                    int(r["id"])
+                    for _, r in df_diario_editado.iterrows()
+                    if bool(r.get("Borrar"))
+                ]
+                if ids_marcados:
+                    if st.button(
+                        f"🗑️ Borrar {len(ids_marcados)} Asiento(s) Marcado(s)",
+                        type="primary",
+                        key="btn_borrar_masivo_diario",
+                    ):
+                        eliminados = _eliminar_asientos_por_ids(conn, ids_marcados)
+                        guardar_y_sincronizar(conn)
+                        st.warning(f"Se eliminaron {eliminados} asiento(s) del libro diario.")
+                        st.rerun()
+
+                st.divider()
                 asiento_ver = st.selectbox(
-                    "Ver detalle o eliminar asiento:",
+                    "Ver detalle o eliminar asiento individual:",
                     df_asientos["id"].tolist(),
                     format_func=lambda x: (
                         f"Asiento #{df_asientos[df_asientos['id']==x]['Asiento'].values[0]} | "
@@ -2246,106 +2818,162 @@ elif menu == "📥 Importar desde Excel":
             "(opcionales: `moneda` con `'CRC'` o `'USD'`, `tipo_cambio`, `tipo_asiento`, `num_comprobante`, `forma_pago`)."
         )
         archivo_excel = st.file_uploader("Subir archivo Excel (.xlsx)", type=["xlsx"], key="up_asientos")
-        if archivo_excel and st.button("🚀 Procesar e Importar Asientos", type="primary"):
+        if archivo_excel:
             try:
-                df_imp = pd.read_excel(archivo_excel)
-                df_imp.columns = [str(c).strip().lower() for c in df_imp.columns]
-                req = {"num_asiento", "fecha", "concepto", "codigo_cuenta", "debe", "haber"}
-                if not req.issubset(set(df_imp.columns)):
-                    st.error(f"Faltan columnas obligatorias en el Excel: {req - set(df_imp.columns)}")
-                else:
-                    df_cat = obtener_catalogo(conn, empresa_id)
-                    mapa_cod = {str(r["codigo"]).strip(): int(r["id"]) for _, r in df_cat.iterrows()}
-                    df_imp["codigo_cuenta"] = df_imp["codigo_cuenta"].astype(str).str.strip()
-                    df_imp["debe"] = pd.to_numeric(df_imp["debe"], errors="coerce").fillna(0.0)
-                    df_imp["haber"] = pd.to_numeric(df_imp["haber"], errors="coerce").fillna(0.0)
+                df_imp_prev_mas = pd.read_excel(archivo_excel)
+                df_imp_prev_mas.columns = [str(c).strip().lower() for c in df_imp_prev_mas.columns]
+                reemplazar_masivo = False
+                confirmar_masivo = True
 
-                    faltantes = set(df_imp["codigo_cuenta"]) - set(mapa_cod.keys())
-                    if faltantes:
-                        st.error(f"Códigos de cuenta inexistentes en el catálogo: {', '.join(sorted(faltantes))}")
-                    else:
-                        cur = conn.cursor()
-                        insertados = 0
-                        for num_a, grupo in df_imp.groupby("num_asiento"):
-                            dif_g = round(grupo["debe"].sum() - grupo["haber"].sum(), 2)
-                            if abs(dif_g) >= 0.01:
-                                st.error(f"El asiento #{num_a} está descuadrado por {dif_g:,.2f}. Importación cancelada.")
-                                conn.rollback()
-                                st.stop()
-                            prim = grupo.iloc[0]
-                            fecha_dt = pd.to_datetime(prim["fecha"]).date()
-                            fecha_str = fecha_dt.strftime("%Y-%m-%d")
-                            periodo_str = fecha_str[:7]
-                            mon_fila = str(prim.get("moneda", "CRC")).strip().upper()
-                            es_fila_usd = mon_fila in {"USD", "DOLARES", "DÓLARES", "$"}
-
-                            if es_fila_usd:
-                                tc_fila = pd.to_numeric(prim.get("tipo_cambio", None), errors="coerce")
-                                if pd.notna(tc_fila) and float(tc_fila) > 0:
-                                    tc_usado = float(tc_fila)
-                                else:
-                                    tc_bccr_val, _ = tc_bccr.obtener_tc_bccr(conn, fecha_dt, tipo_tc="compra")
-                                    tc_usado = float(tc_bccr_val) if tc_bccr_val else 510.0
-                            else:
-                                tc_usado = 1.0
-
-                            cur.execute(
-                                """
-                                INSERT INTO asientos_cabecera (
-                                    empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento,
-                                    fecha_registro, forma_pago, num_comprobante, usuario_creacion,
-                                    moneda_dig, tipo_cambio_bccr, modalidad_tc
-                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                (
-                                    empresa_id,
-                                    int(num_a),
-                                    fecha_str,
-                                    periodo_str,
-                                    str(prim["concepto"]).strip(),
-                                    str(prim.get("tipo_asiento", "Diario")),
-                                    datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                    str(prim.get("forma_pago", "Transferencia / SINPE")),
-                                    str(prim.get("num_comprobante", "")),
-                                    "Importación Excel",
-                                    "USD" if es_fila_usd else "CRC",
-                                    tc_usado,
-                                    "BCCR/Excel" if es_fila_usd else "N/A",
-                                ),
+                if "num_asiento" in df_imp_prev_mas.columns:
+                    nums_arch = sorted(
+                        {int(x) for x in pd.to_numeric(df_imp_prev_mas["num_asiento"], errors="coerce").dropna().tolist()}
+                    )
+                    if nums_arch:
+                        ph_n = ",".join(["?"] * len(nums_arch))
+                        df_nums_ya = pd.read_sql_query(
+                            f"""
+                            SELECT id, num_asiento, fecha, concepto
+                            FROM asientos_cabecera
+                            WHERE empresa_id = ? AND num_asiento IN ({ph_n})
+                            ORDER BY num_asiento ASC
+                            """,
+                            conn,
+                            params=[int(empresa_id)] + nums_arch,
+                        )
+                        if not df_nums_ya.empty:
+                            st.warning(
+                                f"⚠️ **Advertencia — Números de asiento ya existentes:** "
+                                f"Los asientos #{', #'.join(df_nums_ya['num_asiento'].astype(str).tolist())} ya existen en esta empresa. "
+                                f"Si activa el reemplazo, **reemplazarán a los asientos anteriores** con el mismo número."
                             )
-                            aid = cur.lastrowid
-                            for _, r in grupo.iterrows():
-                                d_orig = float(r["debe"])
-                                h_orig = float(r["haber"])
-                                d_crc = round(d_orig * tc_usado, 2)
-                                h_crc = round(h_orig * tc_usado, 2)
-                                d_usd = round(d_orig, 2) if es_fila_usd else 0.0
-                                h_usd = round(h_orig, 2) if es_fila_usd else 0.0
+                            st.dataframe(df_nums_ya, use_container_width=True, hide_index=True)
+                            reemplazar_masivo = st.checkbox(
+                                "Reemplazar los asientos existentes con el mismo número de asiento",
+                                value=True,
+                                key="chk_reemplazar_masivo",
+                            )
+                            confirmar_masivo = reemplazar_masivo
+            except Exception:
+                confirmar_masivo = True
+                reemplazar_masivo = False
+
+            if st.button("🚀 Procesar e Importar Asientos", type="primary", disabled=not confirmar_masivo):
+                try:
+                    df_imp = pd.read_excel(archivo_excel)
+                    df_imp.columns = [str(c).strip().lower() for c in df_imp.columns]
+                    req = {"num_asiento", "fecha", "concepto", "codigo_cuenta", "debe", "haber"}
+                    if not req.issubset(set(df_imp.columns)):
+                        st.error(f"Faltan columnas obligatorias en el Excel: {req - set(df_imp.columns)}")
+                    else:
+                        df_cat = obtener_catalogo(conn, empresa_id)
+                        mapa_cod = {str(r["codigo"]).strip(): int(r["id"]) for _, r in df_cat.iterrows()}
+                        df_imp["codigo_cuenta"] = df_imp["codigo_cuenta"].astype(str).str.strip()
+                        df_imp["debe"] = pd.to_numeric(df_imp["debe"], errors="coerce").fillna(0.0)
+                        df_imp["haber"] = pd.to_numeric(df_imp["haber"], errors="coerce").fillna(0.0)
+
+                        faltantes = set(df_imp["codigo_cuenta"]) - set(mapa_cod.keys())
+                        if faltantes:
+                            st.error(f"Códigos de cuenta inexistentes en el catálogo: {', '.join(sorted(faltantes))}")
+                        else:
+                            cur = conn.cursor()
+                            insertados = 0
+                            reemplazados = 0
+                            for num_a, grupo in df_imp.groupby("num_asiento"):
+                                dif_g = round(grupo["debe"].sum() - grupo["haber"].sum(), 2)
+                                if abs(dif_g) >= 0.01:
+                                    st.error(f"El asiento #{num_a} está descuadrado por {dif_g:,.2f}. Importación cancelada.")
+                                    conn.rollback()
+                                    st.stop()
+
+                                existentes_mismo_num = cur.execute(
+                                    "SELECT id FROM asientos_cabecera WHERE empresa_id = ? AND num_asiento = ?",
+                                    (int(empresa_id), int(num_a)),
+                                ).fetchall()
+                                if existentes_mismo_num:
+                                    if reemplazar_masivo:
+                                        ids_prev = [int(r[0]) for r in existentes_mismo_num]
+                                        reemplazados += _eliminar_asientos_por_ids(conn, ids_prev)
+                                    else:
+                                        continue
+
+                                prim = grupo.iloc[0]
+                                fecha_dt = pd.to_datetime(prim["fecha"]).date()
+                                fecha_str = fecha_dt.strftime("%Y-%m-%d")
+                                periodo_str = fecha_str[:7]
+                                mon_fila = str(prim.get("moneda", "CRC")).strip().upper()
+                                es_fila_usd = mon_fila in {"USD", "DOLARES", "DÓLARES", "$"}
+
+                                if es_fila_usd:
+                                    tc_fila = pd.to_numeric(prim.get("tipo_cambio", None), errors="coerce")
+                                    if pd.notna(tc_fila) and float(tc_fila) > 0:
+                                        tc_usado = float(tc_fila)
+                                    else:
+                                        tc_bccr_val, _ = tc_bccr.obtener_tc_bccr(conn, fecha_dt, tipo_tc="compra")
+                                        tc_usado = float(tc_bccr_val) if tc_bccr_val else 510.0
+                                else:
+                                    tc_usado = 1.0
+
                                 cur.execute(
                                     """
-                                    INSERT INTO asientos_detalle (
-                                        asiento_id, cuenta_id, debe, haber, conciliado,
-                                        moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado
-                                    ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+                                    INSERT INTO asientos_cabecera (
+                                        empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento,
+                                        fecha_registro, forma_pago, num_comprobante, usuario_creacion,
+                                        moneda_dig, tipo_cambio_bccr, modalidad_tc
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                                     """,
                                     (
-                                        aid,
-                                        mapa_cod[r["codigo_cuenta"]],
-                                        d_crc,
-                                        h_crc,
+                                        empresa_id,
+                                        int(num_a),
+                                        fecha_str,
+                                        periodo_str,
+                                        str(prim["concepto"]).strip(),
+                                        str(prim.get("tipo_asiento", "Diario")),
+                                        datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                        str(prim.get("forma_pago", "Transferencia / SINPE")),
+                                        str(prim.get("num_comprobante", "")),
+                                        "Importación Excel",
                                         "USD" if es_fila_usd else "CRC",
-                                        d_usd,
-                                        h_usd,
                                         tc_usado,
+                                        "BCCR/Excel" if es_fila_usd else "N/A",
                                     ),
                                 )
-                            insertados += 1
+                                aid = cur.lastrowid
+                                for _, r in grupo.iterrows():
+                                    d_orig = float(r["debe"])
+                                    h_orig = float(r["haber"])
+                                    d_crc = round(d_orig * tc_usado, 2)
+                                    h_crc = round(h_orig * tc_usado, 2)
+                                    d_usd = round(d_orig, 2) if es_fila_usd else 0.0
+                                    h_usd = round(h_orig, 2) if es_fila_usd else 0.0
+                                    cur.execute(
+                                        """
+                                        INSERT INTO asientos_detalle (
+                                            asiento_id, cuenta_id, debe, haber, conciliado,
+                                            moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado
+                                        ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)
+                                        """,
+                                        (
+                                            aid,
+                                            mapa_cod[r["codigo_cuenta"]],
+                                            d_crc,
+                                            h_crc,
+                                            "USD" if es_fila_usd else "CRC",
+                                            d_usd,
+                                            h_usd,
+                                            tc_usado,
+                                        ),
+                                    )
+                                insertados += 1
 
-                        guardar_y_sincronizar(conn)
-                        st.success(f"Se importaron {insertados} asientos contables convertidos a Colones (₡).")
-            except Exception as e:
-                conn.rollback()
-                st.error(f"Error durante la importación: {e}")
+                            guardar_y_sincronizar(conn)
+                            msg_fin = f"Se importaron {insertados} asiento(s) contable(s) convertidos a Colones (₡)."
+                            if reemplazados > 0:
+                                msg_fin += f" Se reemplazaron {reemplazados} asiento(s) previo(s)."
+                            st.success(msg_fin)
+                except Exception as e:
+                    conn.rollback()
+                    st.error(f"Error durante la importación: {e}")
 
 
 # ==========================================

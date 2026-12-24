@@ -6,7 +6,7 @@ import streamlit as st
 
 
 class PgCursorWrapper:
-    """Cursor compatible con llamadas básicas estilo sqlite3."""
+    """Cursor compatible con llamadas estilo sqlite3 y pandas.read_sql_query."""
 
     def __init__(self, cur):
         self._cur = cur
@@ -18,8 +18,10 @@ class PgCursorWrapper:
         if s.upper().startswith("PRAGMA"):
             return "SELECT 1"
 
+        # Convertir placeholders ? -> %s fuera de comillas simples
         s = re.sub(r"\?(?=(?:[^']*'[^']*')*[^']*$)", "%s", s)
 
+        # INSERT OR IGNORE -> ON CONFLICT DO NOTHING
         es_insert_or_ignore = bool(
             re.match(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\s+", s, flags=re.IGNORECASE)
         )
@@ -33,6 +35,7 @@ class PgCursorWrapper:
             if "ON CONFLICT" not in s.upper():
                 s = s.rstrip(";") + " ON CONFLICT DO NOTHING"
 
+        # En INSERTs sin RETURNING, pedir id para emular lastrowid
         if (
             re.match(r"^\s*INSERT\s+INTO\s+", s, flags=re.IGNORECASE)
             and "RETURNING" not in s.upper()
@@ -71,11 +74,27 @@ class PgCursorWrapper:
                 raise
         return self
 
+    def executemany(self, sql, seq_of_params):
+        adapted = self._adapt_sql(sql).replace(" RETURNING id", "")
+        self._cur.executemany(adapted, seq_of_params)
+        return self
+
     def fetchone(self):
         return self._cur.fetchone()
 
+    def fetchmany(self, size=None):
+        if size is None:
+            return self._cur.fetchmany()
+        return self._cur.fetchmany(size)
+
     def fetchall(self):
         return self._cur.fetchall()
+
+    def close(self):
+        try:
+            self._cur.close()
+        except Exception:
+            pass
 
     @property
     def description(self):
@@ -84,6 +103,12 @@ class PgCursorWrapper:
     @property
     def rowcount(self):
         return self._cur.rowcount
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
 
 
 class PgConnectionWrapper:

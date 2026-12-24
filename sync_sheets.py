@@ -58,17 +58,27 @@ TABLAS_ESQUEMA = {
             num_comprobante TEXT,
             detalle_comprobante TEXT,
             num_cheque TEXT,
-            usuario_creacion TEXT
+            usuario_creacion TEXT,
+            moneda_dig TEXT DEFAULT 'CRC',
+            tipo_cambio_bccr REAL DEFAULT 1.0,
+            modalidad_tc TEXT DEFAULT 'N/A',
+            huella_origen TEXT
         )
     """,
     "asientos_detalle": """
         CREATE TABLE IF NOT EXISTS asientos_detalle (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             asiento_id INTEGER NOT NULL,
-            cuenta_id INTEGER NOT NULL,
+            cuenta_id INTEGER,
+            codigo_cuenta_pendiente TEXT DEFAULT '',
+            tarifa_iva TEXT DEFAULT 'SIN_IVA',
             debe REAL DEFAULT 0.0,
             haber REAL DEFAULT 0.0,
-            conciliado INTEGER DEFAULT 0
+            conciliado INTEGER DEFAULT 0,
+            moneda_origen TEXT DEFAULT 'CRC',
+            monto_usd_debe REAL DEFAULT 0.0,
+            monto_usd_haber REAL DEFAULT 0.0,
+            tipo_cambio_aplicado REAL DEFAULT 1.0
         )
     """,
     "plantilla_catalogo_cuentas": """
@@ -167,6 +177,10 @@ COLS_ENTERAS = {
 COLS_NUMERICAS = COLS_ENTERAS | {
     "debe",
     "haber",
+    "tipo_cambio_bccr",
+    "monto_usd_debe",
+    "monto_usd_haber",
+    "tipo_cambio_aplicado",
     "saldo_banco",
     "saldo_libros_ini",
     "saldo_libros_fin",
@@ -194,6 +208,55 @@ COLS_NUMERICAS = COLS_ENTERAS | {
     "creditos_fiscales",
     "saldo_favor",
 }
+
+
+def _limpiar_numero_celda(val: Any) -> float:
+    """Convierte cadenas con comas o puntos (CR/US) a float sin perder decimales."""
+    if val is None or val == "":
+        return 0.0
+    if isinstance(val, (int, float)):
+        return 0.0 if pd.isna(val) else float(val)
+    s = (
+        str(val)
+        .replace("₡", "")
+        .replace("¢", "")
+        .replace("$", "")
+        .replace("CRC", "")
+        .replace("USD", "")
+        .replace(" ", "")
+        .strip()
+    )
+    if not s or s.lower() in ("nan", "none", "null"):
+        return 0.0
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        neg = True
+        s = s[1:-1].strip()
+    if s.startswith("-"):
+        neg = True
+        s = s[1:].strip()
+
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        partes = s.split(",")
+        if len(partes) == 2 and len(partes[1]) in (1, 2):
+            s = s.replace(",", ".")
+        else:
+            s = s.replace(",", "")
+
+    try:
+        num = float(s)
+        return -num if neg else num
+    except Exception:
+        return 0.0
+
+
+def _limpiar_serie_numerica(serie: pd.Series) -> pd.Series:
+    return serie.apply(_limpiar_numero_celda).astype(float)
 
 
 def _buscar_credenciales(obj: Any) -> dict | None:
@@ -301,12 +364,10 @@ def _leer_todas_las_hojas_cache() -> dict[str, pd.DataFrame] | None:
     if not tablas_validas:
         return {}
 
-    rangos = [f"'{t}'!A:AZ" for t in tablas_validas]
-    resp = sh.values_batch_get(rangos)
-
     resultado: dict[str, pd.DataFrame] = {}
-    for tabla, vr in zip(tablas_validas, resp.get("valueRanges", [])):
-        filas = vr.get("values", [])
+    for tabla in tablas_validas:
+        ws = sh.worksheet(tabla)
+        filas = ws.get_all_values()
         if len(filas) > 1:
             headers = [str(h).strip() for h in filas[0] if str(h).strip()]
             n_cols = len(headers)
@@ -329,25 +390,35 @@ def _asegurar_columnas_tabla(conn: sqlite3.Connection, tabla: str):
         cur.execute(TABLAS_ESQUEMA[tabla])
         return
 
-    tiene_pk = any(col[5] == 1 for col in info)
-    if not tiene_pk:
-        cur.execute(f"ALTER TABLE {tabla} RENAME TO _tmp_{tabla}")
-        cur.execute(TABLAS_ESQUEMA[tabla])
-        cols_nuevas = [c[1] for c in cur.execute(f"PRAGMA table_info({tabla})").fetchall()]
-        cols_viejas = [c[1] for c in info if c[1] in cols_nuevas]
-        cols_str = ", ".join(cols_viejas)
-        cur.execute(
-            f"INSERT OR IGNORE INTO {tabla} ({cols_str}) SELECT {cols_str} FROM _tmp_{tabla}"
-        )
-        cur.execute(f"DROP TABLE _tmp_{tabla}")
-    else:
-        cols_existentes = {c[1] for c in info}
-        if tabla == "asientos_detalle" and "conciliado" not in cols_existentes:
+    cols_existentes = {c[1] for c in info}
+    if tabla == "asientos_detalle":
+        if "conciliado" not in cols_existentes:
             cur.execute("ALTER TABLE asientos_detalle ADD COLUMN conciliado INTEGER DEFAULT 0")
-        if tabla == "empresas" and "fecha_inicio_actividades" not in cols_existentes:
-            cur.execute("ALTER TABLE empresas ADD COLUMN fecha_inicio_actividades TEXT")
-        if tabla == "asientos_cabecera" and "usuario_creacion" not in cols_existentes:
+        if "codigo_cuenta_pendiente" not in cols_existentes:
+            cur.execute("ALTER TABLE asientos_detalle ADD COLUMN codigo_cuenta_pendiente TEXT DEFAULT ''")
+        if "tarifa_iva" not in cols_existentes:
+            cur.execute("ALTER TABLE asientos_detalle ADD COLUMN tarifa_iva TEXT DEFAULT 'SIN_IVA'")
+        if "moneda_origen" not in cols_existentes:
+            cur.execute("ALTER TABLE asientos_detalle ADD COLUMN moneda_origen TEXT DEFAULT 'CRC'")
+        if "monto_usd_debe" not in cols_existentes:
+            cur.execute("ALTER TABLE asientos_detalle ADD COLUMN monto_usd_debe REAL DEFAULT 0.0")
+        if "monto_usd_haber" not in cols_existentes:
+            cur.execute("ALTER TABLE asientos_detalle ADD COLUMN monto_usd_haber REAL DEFAULT 0.0")
+        if "tipo_cambio_aplicado" not in cols_existentes:
+            cur.execute("ALTER TABLE asientos_detalle ADD COLUMN tipo_cambio_aplicado REAL DEFAULT 1.0")
+    elif tabla == "empresas" and "fecha_inicio_actividades" not in cols_existentes:
+        cur.execute("ALTER TABLE empresas ADD COLUMN fecha_inicio_actividades TEXT")
+    elif tabla == "asientos_cabecera":
+        if "usuario_creacion" not in cols_existentes:
             cur.execute("ALTER TABLE asientos_cabecera ADD COLUMN usuario_creacion TEXT")
+        if "moneda_dig" not in cols_existentes:
+            cur.execute("ALTER TABLE asientos_cabecera ADD COLUMN moneda_dig TEXT DEFAULT 'CRC'")
+        if "tipo_cambio_bccr" not in cols_existentes:
+            cur.execute("ALTER TABLE asientos_cabecera ADD COLUMN tipo_cambio_bccr REAL DEFAULT 1.0")
+        if "modalidad_tc" not in cols_existentes:
+            cur.execute("ALTER TABLE asientos_cabecera ADD COLUMN modalidad_tc TEXT DEFAULT 'N/A'")
+        if "huella_origen" not in cols_existentes:
+            cur.execute("ALTER TABLE asientos_cabecera ADD COLUMN huella_origen TEXT")
 
 
 def _normalizar_valor_celda(val: Any) -> Any:
@@ -375,7 +446,6 @@ def inicializar_y_descargar_bd(conn: sqlite3.Connection, forzar: bool = False):
         if datos_hojas is None:
             return
 
-        # Orden respetando dependencias lógicas
         orden_tablas = [
             "empresas",
             "plantilla_catalogo_cuentas",
@@ -405,14 +475,12 @@ def inicializar_y_descargar_bd(conn: sqlite3.Connection, forzar: bool = False):
                 for col in cols_validas:
                     if col in COLS_ENTERAS:
                         df_copia[col] = (
-                            pd.to_numeric(df_copia[col], errors="coerce")
-                            .fillna(0)
+                            _limpiar_serie_numerica(df_copia[col])
+                            .round()
                             .astype(int)
                         )
                     elif col in COLS_NUMERICAS:
-                        df_copia[col] = pd.to_numeric(
-                            df_copia[col], errors="coerce"
-                        ).fillna(0.0)
+                        df_copia[col] = _limpiar_serie_numerica(df_copia[col])
                     else:
                         df_copia[col] = (
                             df_copia[col]
@@ -450,8 +518,7 @@ def subir_bd_a_sheets(conn: sqlite3.Connection, forzar: bool = True) -> tuple[bo
         tablas_validas = [t for t in tablas if t in existentes]
 
         firma_actual = []
-        datos_batch = []
-        rangos_limpiar = []
+        paquetes_tabla = []
         resumen_filas = []
 
         for tabla in tablas_validas:
@@ -463,22 +530,24 @@ def subir_bd_a_sheets(conn: sqlite3.Connection, forzar: bool = True) -> tuple[bo
             ]
             valores = [headers] + filas_limpias if headers else []
             resumen_filas.append(f"{tabla}: {len(filas_limpias)}")
-            firma_actual.append((tabla, len(filas_limpias), str(filas_limpias[-1]) if filas_limpias else ""))
-
-            rangos_limpiar.append(f"'{tabla}'!A:AZ")
-            if valores:
-                datos_batch.append({"range": f"'{tabla}'!A1", "values": valores})
+            firma_actual.append(
+                (tabla, len(filas_limpias), str(filas_limpias[-1]) if filas_limpias else "")
+            )
+            paquetes_tabla.append((tabla, valores))
 
         firma_str = str(hash(tuple(firma_actual)))
         if not forzar and st.session_state.get("ultima_firma_sheets") == firma_str:
             return True, "Sin cambios detectados."
 
-        if rangos_limpiar:
-            sh.values_batch_clear({"ranges": rangos_limpiar})
-        if datos_batch:
-            sh.values_batch_update(
-                {"valueInputOption": "USER_ENTERED", "data": datos_batch}
-            )
+        for tabla, valores in paquetes_tabla:
+            ws = sh.worksheet(tabla)
+            ws.clear()
+            if valores:
+                ws.update(
+                    range_name="A1",
+                    values=valores,
+                    value_input_option="RAW",
+                )
 
         st.session_state["ultima_firma_sheets"] = firma_str
         _leer_todas_las_hojas_cache.clear()

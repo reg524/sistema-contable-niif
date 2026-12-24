@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.streamlit/secrets.toml
+sistema_contable.db
+sistema_contable.db-*
+backups/
+*.zip
+.env

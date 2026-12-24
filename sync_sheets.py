@@ -1,8 +1,12 @@
+import json
+import re
 import sqlite3
-from google.oauth2.service_account import Credentials
+from typing import Any
+
 import gspread
 import pandas as pd
 import streamlit as st
+from google.oauth2.service_account import Credentials
 
 TABLAS_ESQUEMA = {
     "empresas": """
@@ -146,7 +150,7 @@ TABLAS_ESQUEMA = {
     """,
 }
 
-COLS_NUMERICAS = {
+COLS_ENTERAS = {
     "id",
     "empresa_id",
     "cuenta_id",
@@ -158,6 +162,9 @@ COLS_NUMERICAS = {
     "anio",
     "mes",
     "anio_fiscal",
+}
+
+COLS_NUMERICAS = COLS_ENTERAS | {
     "debe",
     "haber",
     "saldo_banco",
@@ -189,68 +196,133 @@ COLS_NUMERICAS = {
 }
 
 
-def _buscar_credenciales(d):
-    if isinstance(d, dict):
-        if "private_key" in d and "client_email" in d:
-            return d
-        for v in d.values():
+def _buscar_credenciales(obj: Any) -> dict | None:
+    if isinstance(obj, dict):
+        if "private_key" in obj and "client_email" in obj:
+            creds = dict(obj)
+            pk = creds.get("private_key", "")
+            if isinstance(pk, str) and "\\n" in pk:
+                creds["private_key"] = pk.replace("\\n", "\n")
+            return creds
+        for v in obj.values():
             res = _buscar_credenciales(v)
             if res:
                 return res
     return None
 
 
+def _extraer_spreadsheet_ref(secrets_dict: dict) -> tuple[str | None, str]:
+    for ruta in (
+        ("connections", "gsheets", "spreadsheet"),
+        ("gsheets", "spreadsheet"),
+        ("gsheets_spreadsheet",),
+        ("gsheets_url",),
+    ):
+        cur = secrets_dict
+        ok = True
+        for k in ruta:
+            if isinstance(cur, dict) and k in cur:
+                cur = cur[k]
+            else:
+                ok = False
+                break
+        if ok and isinstance(cur, str) and cur.strip():
+            valor = cur.strip()
+            match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", valor)
+            if match:
+                return match.group(1), "key"
+            return valor, "url" if valor.startswith("http") else "key"
+    return "BD_Sistema_Contable", "title"
+
+
 @st.cache_resource(show_spinner=False)
 def _obtener_cliente_gspread():
     try:
-        info_creds = _buscar_credenciales(st.secrets.to_dict())
-        if not info_creds:
-            return None
-        creds = Credentials.from_service_account_info(
-            info_creds,
-            scopes=[
-                "https://www.googleapis.com/auth/spreadsheets",
-                "https://www.googleapis.com/auth/drive",
-            ],
-        )
-        return gspread.authorize(creds)
+        secrets_dict = st.secrets.to_dict()
     except Exception:
         return None
+
+    info_creds = _buscar_credenciales(secrets_dict)
+    if not info_creds:
+        return None
+
+    creds = Credentials.from_service_account_info(
+        info_creds,
+        scopes=[
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive",
+        ],
+    )
+    return gspread.authorize(creds)
 
 
 def _conectar_sheets():
     client = _obtener_cliente_gspread()
     if client is None:
         return None
-    return client.open("BD_Sistema_Contable")
+
+    try:
+        secrets_dict = st.secrets.to_dict()
+    except Exception:
+        secrets_dict = {}
+
+    ref, modo = _extraer_spreadsheet_ref(secrets_dict)
+    if modo == "key":
+        try:
+            return client.open_by_key(ref)
+        except Exception:
+            return client.open("BD_Sistema_Contable")
+    if modo == "url":
+        return client.open_by_url(ref)
+    return client.open(ref or "BD_Sistema_Contable")
+
+
+def _asegurar_pestanas(sh, nombres_tablas: list[str]) -> set[str]:
+    existentes = {ws.title for ws in sh.worksheets()}
+    faltantes = [t for t in nombres_tablas if t not in existentes]
+    for nombre in faltantes:
+        try:
+            sh.add_worksheet(title=nombre, rows=1000, cols=30)
+            existentes.add(nombre)
+        except Exception:
+            pass
+    return existentes
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _leer_todas_las_hojas_cache():
+def _leer_todas_las_hojas_cache() -> dict[str, pd.DataFrame] | None:
     sh = _conectar_sheets()
     if sh is None:
         return None
+
     tablas = list(TABLAS_ESQUEMA.keys())
-    rangos = [f"'{t}'!A:Z" for t in tablas]
+    existentes = _asegurar_pestanas(sh, tablas)
+    tablas_validas = [t for t in tablas if t in existentes]
+    if not tablas_validas:
+        return {}
+
+    rangos = [f"'{t}'!A:AZ" for t in tablas_validas]
     resp = sh.values_batch_get(rangos)
-    resultado = {}
-    for tabla, vr in zip(tablas, resp.get("valueRanges", [])):
+
+    resultado: dict[str, pd.DataFrame] = {}
+    for tabla, vr in zip(tablas_validas, resp.get("valueRanges", [])):
         filas = vr.get("values", [])
         if len(filas) > 1:
             headers = [str(h).strip() for h in filas[0] if str(h).strip()]
             n_cols = len(headers)
+            if n_cols == 0:
+                continue
             filas_norm = [
                 (f + [""] * (n_cols - len(f)))[:n_cols]
                 for f in filas[1:]
-                if any(f)
+                if any(str(x).strip() != "" for x in f)
             ]
             if filas_norm:
                 resultado[tabla] = pd.DataFrame(filas_norm, columns=headers)
     return resultado
 
 
-def _asegurar_columnas_tabla(conn, tabla):
-    """Asegura que la tabla tenga PRIMARY KEY AUTOINCREMENT y todas sus columnas."""
+def _asegurar_columnas_tabla(conn: sqlite3.Connection, tabla: str):
     cur = conn.cursor()
     info = cur.execute(f"PRAGMA table_info({tabla})").fetchall()
     if not info:
@@ -259,7 +331,6 @@ def _asegurar_columnas_tabla(conn, tabla):
 
     tiene_pk = any(col[5] == 1 for col in info)
     if not tiene_pk:
-        # Reconstruir tabla preservando datos y restaurando PRIMARY KEY AUTOINCREMENT
         cur.execute(f"ALTER TABLE {tabla} RENAME TO _tmp_{tabla}")
         cur.execute(TABLAS_ESQUEMA[tabla])
         cols_nuevas = [c[1] for c in cur.execute(f"PRAGMA table_info({tabla})").fetchall()]
@@ -270,7 +341,6 @@ def _asegurar_columnas_tabla(conn, tabla):
         )
         cur.execute(f"DROP TABLE _tmp_{tabla}")
     else:
-        # Agregar columnas nuevas si faltan
         cols_existentes = {c[1] for c in info}
         if tabla == "asientos_detalle" and "conciliado" not in cols_existentes:
             cur.execute("ALTER TABLE asientos_detalle ADD COLUMN conciliado INTEGER DEFAULT 0")
@@ -280,14 +350,24 @@ def _asegurar_columnas_tabla(conn, tabla):
             cur.execute("ALTER TABLE asientos_cabecera ADD COLUMN usuario_creacion TEXT")
 
 
-def inicializar_y_descargar_bd(conn):
+def _normalizar_valor_celda(val: Any) -> Any:
+    if val is None:
+        return ""
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False)
+    if pd.isna(val):
+        return ""
+    return val
+
+
+def inicializar_y_descargar_bd(conn: sqlite3.Connection, forzar: bool = False):
     cur = conn.cursor()
     for tabla, ddl in TABLAS_ESQUEMA.items():
         cur.execute(ddl)
         _asegurar_columnas_tabla(conn, tabla)
     conn.commit()
 
-    if st.session_state.get("sheets_descargado", False):
+    if not forzar and st.session_state.get("sheets_descargado", False):
         return
 
     try:
@@ -295,27 +375,61 @@ def inicializar_y_descargar_bd(conn):
         if datos_hojas is None:
             return
 
-        for tabla, df in datos_hojas.items():
+        # Orden respetando dependencias lógicas
+        orden_tablas = [
+            "empresas",
+            "plantilla_catalogo_cuentas",
+            "catalogo_cuentas",
+            "saldos_iniciales",
+            "asientos_cabecera",
+            "asientos_detalle",
+            "conciliaciones_bancarias",
+            "declaraciones_iva",
+            "declaraciones_renta",
+        ]
+
+        for tabla in orden_tablas:
+            df = datos_hojas.get(tabla)
+            if df is None or df.empty:
+                continue
             try:
                 cols_db = [
                     c[1]
                     for c in cur.execute(f"PRAGMA table_info({tabla})").fetchall()
                 ]
-                df_copia = df[[c for c in df.columns if c in cols_db]].copy()
-                if df_copia.empty:
+                cols_validas = [c for c in df.columns if c in cols_db]
+                if not cols_validas:
                     continue
 
-                for col in df_copia.columns:
-                    if col in COLS_NUMERICAS:
+                df_copia = df[cols_validas].copy()
+                for col in cols_validas:
+                    if col in COLS_ENTERAS:
+                        df_copia[col] = (
+                            pd.to_numeric(df_copia[col], errors="coerce")
+                            .fillna(0)
+                            .astype(int)
+                        )
+                    elif col in COLS_NUMERICAS:
                         df_copia[col] = pd.to_numeric(
                             df_copia[col], errors="coerce"
-                        ).fillna(0)
+                        ).fillna(0.0)
                     else:
-                        df_copia[col] = df_copia[col].astype(str)
+                        df_copia[col] = (
+                            df_copia[col]
+                            .fillna("")
+                            .astype(str)
+                            .replace({"None": "", "nan": "", "NaN": ""})
+                        )
 
-                # Limpiar filas previas y usar 'append' para NO destruir el AUTOINCREMENT
                 cur.execute(f"DELETE FROM {tabla}")
-                df_copia.to_sql(tabla, conn, if_exists="append", index=False)
+                placeholders = ", ".join(["?"] * len(cols_validas))
+                cols_sql = ", ".join(cols_validas)
+                filas_sql = [tuple(row) for row in df_copia.itertuples(index=False, name=None)]
+                if filas_sql:
+                    cur.executemany(
+                        f"INSERT OR REPLACE INTO {tabla} ({cols_sql}) VALUES ({placeholders})",
+                        filas_sql,
+                    )
             except Exception as e:
                 st.warning(f"Aviso descargando '{tabla}': {e}")
 
@@ -325,40 +439,56 @@ def inicializar_y_descargar_bd(conn):
         st.warning(f"Modo local activo (sin sincronizar con Sheets): {e}")
 
 
-def subir_bd_a_sheets(conn):
+def subir_bd_a_sheets(conn: sqlite3.Connection, forzar: bool = True) -> tuple[bool, str]:
     try:
         sh = _conectar_sheets()
         if sh is None:
-            return
+            return False, "No se pudo autenticar con Google Sheets (revise st.secrets)."
+
+        tablas = list(TABLAS_ESQUEMA.keys())
+        existentes = _asegurar_pestanas(sh, tablas)
+        tablas_validas = [t for t in tablas if t in existentes]
 
         firma_actual = []
         datos_batch = []
         rangos_limpiar = []
+        resumen_filas = []
 
-        for tabla in TABLAS_ESQUEMA.keys():
-            df = pd.read_sql_query(f"SELECT * FROM {tabla}", conn).fillna("")
-            valores = [df.columns.tolist()] + df.values.tolist()
-            firma_actual.append(
-                (tabla, len(valores), str(valores[-1]) if valores else "")
-            )
-            rangos_limpiar.append(f"'{tabla}'!A:Z")
-            datos_batch.append({"range": f"'{tabla}'!A1", "values": valores})
+        for tabla in tablas_validas:
+            df = pd.read_sql_query(f"SELECT * FROM {tabla}", conn)
+            headers = list(df.columns)
+            filas_limpias = [
+                [_normalizar_valor_celda(v) for v in row]
+                for row in df.itertuples(index=False, name=None)
+            ]
+            valores = [headers] + filas_limpias if headers else []
+            resumen_filas.append(f"{tabla}: {len(filas_limpias)}")
+            firma_actual.append((tabla, len(filas_limpias), str(filas_limpias[-1]) if filas_limpias else ""))
+
+            rangos_limpiar.append(f"'{tabla}'!A:AZ")
+            if valores:
+                datos_batch.append({"range": f"'{tabla}'!A1", "values": valores})
 
         firma_str = str(hash(tuple(firma_actual)))
-        if st.session_state.get("ultima_firma_sheets") == firma_str:
-            return
+        if not forzar and st.session_state.get("ultima_firma_sheets") == firma_str:
+            return True, "Sin cambios detectados."
 
-        sh.values_batch_clear({"ranges": rangos_limpiar})
-        sh.values_batch_update(
-            {"valueInputOption": "USER_ENTERED", "data": datos_batch}
-        )
+        if rangos_limpiar:
+            sh.values_batch_clear({"ranges": rangos_limpiar})
+        if datos_batch:
+            sh.values_batch_update(
+                {"valueInputOption": "USER_ENTERED", "data": datos_batch}
+            )
+
         st.session_state["ultima_firma_sheets"] = firma_str
-    except Exception:
-        pass
+        _leer_todas_las_hojas_cache.clear()
+        return True, "Sincronizado -> " + ", ".join(resumen_filas)
+    except Exception as e:
+        return False, f"Error subiendo a Sheets: {e}"
 
 
-def forzar_refresco_desde_sheets(conn):
+def forzar_refresco_desde_sheets(conn: sqlite3.Connection):
     _leer_todas_las_hojas_cache.clear()
     st.session_state["sheets_descargado"] = False
     st.session_state.pop("ultima_firma_sheets", None)
-    inicializar_y_descargar_bd(conn)
+    inicializar_y_descargar_bd(conn, forzar=True)

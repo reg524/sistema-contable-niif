@@ -7,3 +7,4 @@ fpdf2
 xlrd
 google-auth
 gspread
+psycopg2-binary

@@ -538,10 +538,13 @@ def _estado_secrets_sheets():
 
 def obtener_empresas(conn):
     asegurar_columna_activa_empresas(conn)
-    return pd.read_sql_query(
+    df = pd.read_sql_query(
         "SELECT * FROM empresas WHERE COALESCE(activa, 1) = 1 ORDER BY razon_social",
         conn,
     )
+    if df.empty:
+        df = pd.read_sql_query("SELECT * FROM empresas ORDER BY razon_social", conn)
+    return df
 
 
 def obtener_todas_empresas(conn):

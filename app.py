@@ -15,11 +15,7 @@ import mod_reportes
 import reporte_iva
 import reporte_renta
 import tc_bccr
-from sync_sheets import (
-    forzar_refresco_desde_sheets,
-    inicializar_y_descargar_bd,
-    subir_bd_a_sheets,
-)
+from db_postgres import conectar_postgres, leer_df
 
 # ==========================================
 # CONFIGURACIÓN DE PÁGINA Y ESTILOS
@@ -133,36 +129,43 @@ DB_PATH = "sistema_contable.db"
 
 @st.cache_resource
 def obtener_conexion():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    return conectar_postgres()
+
+
+def _es_postgres(conn):
+    return bool(getattr(conn, "es_postgres", False))
 
 
 def asegurar_columna_activa_empresas(conn):
-    """Asegura que la tabla empresas tenga la columna activa y campos complementarios."""
+    """En PostgreSQL el esquema ya está creado/migrado; solo verifica en SQLite local."""
+    if _es_postgres(conn):
+        return
     cols_emp = {r[1].lower() for r in conn.execute("PRAGMA table_info(empresas)").fetchall()}
     hubo_cambios = False
-    if "nombre_comercial" not in cols_emp:
-        conn.execute("ALTER TABLE empresas ADD COLUMN nombre_comercial TEXT DEFAULT ''")
-        hubo_cambios = True
-    if "representante_legal" not in cols_emp:
-        conn.execute("ALTER TABLE empresas ADD COLUMN representante_legal TEXT DEFAULT ''")
-        hubo_cambios = True
-    if "actividad_economica" not in cols_emp:
-        conn.execute("ALTER TABLE empresas ADD COLUMN actividad_economica TEXT DEFAULT ''")
-        hubo_cambios = True
-    if "fecha_inicio_actividades" not in cols_emp:
-        conn.execute("ALTER TABLE empresas ADD COLUMN fecha_inicio_actividades TEXT DEFAULT ''")
-        hubo_cambios = True
-    if "activa" not in cols_emp:
-        conn.execute("ALTER TABLE empresas ADD COLUMN activa INTEGER NOT NULL DEFAULT 1")
-        hubo_cambios = True
+    for col, decl in [
+        ("nombre_comercial", "TEXT DEFAULT ''"),
+        ("representante_legal", "TEXT DEFAULT ''"),
+        ("actividad_economica", "TEXT DEFAULT ''"),
+        ("fecha_inicio_actividades", "TEXT DEFAULT ''"),
+        ("activa", "INTEGER NOT NULL DEFAULT 1"),
+    ]:
+        if col not in cols_emp:
+            conn.execute(f"ALTER TABLE empresas ADD COLUMN {col} {decl}")
+            hubo_cambios = True
     if hubo_cambios:
         conn.commit()
 
 
 def asegurar_esquema_base(conn):
-    """Crea tablas base si aún no existen, agrega columnas y migra restricciones heredadas."""
+    """Verifica conexión en PostgreSQL; en SQLite crea tablas locales si no existen."""
+    if _es_postgres(conn):
+        try:
+            conn.execute("SELECT 1")
+            return
+        except Exception:
+            conn.rollback()
+            raise
+
     cur = conn.cursor()
     cur.execute(
         """
@@ -333,77 +336,6 @@ def asegurar_esquema_base(conn):
         )
         """
     )
-
-    asegurar_columna_activa_empresas(conn)
-
-    cols_cab = {r[1] for r in conn.execute("PRAGMA table_info(asientos_cabecera)").fetchall()}
-    if "moneda_dig" not in cols_cab:
-        conn.execute("ALTER TABLE asientos_cabecera ADD COLUMN moneda_dig TEXT DEFAULT 'CRC'")
-    if "tipo_cambio_bccr" not in cols_cab:
-        conn.execute("ALTER TABLE asientos_cabecera ADD COLUMN tipo_cambio_bccr REAL DEFAULT 1.0")
-    if "modalidad_tc" not in cols_cab:
-        conn.execute("ALTER TABLE asientos_cabecera ADD COLUMN modalidad_tc TEXT DEFAULT 'N/A'")
-    if "huella_origen" not in cols_cab:
-        conn.execute("ALTER TABLE asientos_cabecera ADD COLUMN huella_origen TEXT")
-
-    cols_det = {r[1] for r in conn.execute("PRAGMA table_info(asientos_detalle)").fetchall()}
-    if "codigo_cuenta_pendiente" not in cols_det:
-        conn.execute("ALTER TABLE asientos_detalle ADD COLUMN codigo_cuenta_pendiente TEXT DEFAULT ''")
-    if "tarifa_iva" not in cols_det:
-        conn.execute("ALTER TABLE asientos_detalle ADD COLUMN tarifa_iva TEXT DEFAULT 'SIN_IVA'")
-    if "moneda_origen" not in cols_det:
-        conn.execute("ALTER TABLE asientos_detalle ADD COLUMN moneda_origen TEXT DEFAULT 'CRC'")
-    if "monto_usd_debe" not in cols_det:
-        conn.execute("ALTER TABLE asientos_detalle ADD COLUMN monto_usd_debe REAL DEFAULT 0.0")
-    if "monto_usd_haber" not in cols_det:
-        conn.execute("ALTER TABLE asientos_detalle ADD COLUMN monto_usd_haber REAL DEFAULT 0.0")
-    if "tipo_cambio_aplicado" not in cols_det:
-        conn.execute("ALTER TABLE asientos_detalle ADD COLUMN tipo_cambio_aplicado REAL DEFAULT 1.0")
-
-    info_det = conn.execute("PRAGMA table_info(asientos_detalle)").fetchall()
-    col_cuenta_notnull = any(r[1] == "cuenta_id" and int(r[3]) == 1 for r in info_det)
-    if col_cuenta_notnull:
-        conn.execute("PRAGMA foreign_keys = OFF;")
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS asientos_detalle_new (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                asiento_id INTEGER NOT NULL,
-                cuenta_id INTEGER,
-                codigo_cuenta_pendiente TEXT DEFAULT '',
-                tarifa_iva TEXT DEFAULT 'SIN_IVA',
-                debe REAL DEFAULT 0.0,
-                haber REAL DEFAULT 0.0,
-                conciliado INTEGER DEFAULT 0,
-                moneda_origen TEXT DEFAULT 'CRC',
-                monto_usd_debe REAL DEFAULT 0.0,
-                monto_usd_haber REAL DEFAULT 0.0,
-                tipo_cambio_aplicado REAL DEFAULT 1.0
-            )
-            """
-        )
-        cur.execute(
-            """
-            INSERT INTO asientos_detalle_new (
-                id, asiento_id, cuenta_id, codigo_cuenta_pendiente, tarifa_iva,
-                debe, haber, conciliado, moneda_origen, monto_usd_debe,
-                monto_usd_haber, tipo_cambio_aplicado
-            )
-            SELECT
-                id, asiento_id, cuenta_id,
-                COALESCE(codigo_cuenta_pendiente, ''),
-                COALESCE(tarifa_iva, 'SIN_IVA'),
-                COALESCE(debe, 0.0), COALESCE(haber, 0.0), COALESCE(conciliado, 0),
-                COALESCE(moneda_origen, 'CRC'), COALESCE(monto_usd_debe, 0.0),
-                COALESCE(monto_usd_haber, 0.0), COALESCE(tipo_cambio_aplicado, 1.0)
-            FROM asientos_detalle
-            """
-        )
-        cur.execute("DROP TABLE asientos_detalle;")
-        cur.execute("ALTER TABLE asientos_detalle_new RENAME TO asientos_detalle;")
-        conn.commit()
-        conn.execute("PRAGMA foreign_keys = ON;")
-
     conn.commit()
 
 
@@ -436,44 +368,23 @@ def restaurar_bd_desde_zip(ruta_zip, db_path):
     return True, f"Base de datos restaurada desde {os.path.basename(ruta_zip)}."
 
 
-def _sincronizar_sheets_seguro(conn, accion="subir"):
-    try:
-        if accion == "bajar" and os.path.exists(DB_PATH) and os.path.getsize(DB_PATH) > 0:
-            ejecutar_backup_automatico(DB_PATH, motivo="pre_bajar_nube")
-        res = subir_bd_a_sheets(conn) if accion == "subir" else forzar_refresco_desde_sheets(conn)
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        if isinstance(res, tuple) and len(res) >= 2:
-            ok, msg = bool(res[0]), str(res[1])
-        elif res is False:
-            ok, msg = False, "La sincronización devolvió False."
-        else:
-            ok, msg = True, "Sincronización completada."
-        st.session_state["ultimo_sync_sheets"] = {"accion": accion, "ok": ok, "msg": msg, "ts": ts}
-        return ok, msg
-    except Exception as exc:
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        msg = f"Error en sync_sheets ({accion}): {exc}"
-        st.session_state["ultimo_sync_sheets"] = {"accion": accion, "ok": False, "msg": msg, "ts": ts}
-        return False, msg
-
-
 def guardar_y_sincronizar(conn, sincronizar_nube=False):
-    """Guarda siempre en SQLite local; la subida a Sheets es explícita para evitar reversiones."""
-    conn.commit()
-    if sincronizar_nube:
-        if os.path.exists(DB_PATH) and os.path.getsize(DB_PATH) > 0:
-            ejecutar_backup_automatico(DB_PATH, motivo="pre_subir_nube")
-        _sincronizar_sheets_seguro(conn, accion="subir")
+    """Guarda directamente en PostgreSQL (Supabase) con rollback seguro ante error."""
+    try:
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
-conn = obtener_conexion()
-asegurar_esquema_base(conn)
-tc_bccr.asegurar_tabla_tc(conn)
-
-# Solo descargar desde nube si la BD local aún no existe o está vacía
-if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0:
-    inicializar_y_descargar_bd(conn)
+try:
+    conn = obtener_conexion()
     asegurar_esquema_base(conn)
+    if not _es_postgres(conn):
+        tc_bccr.asegurar_tabla_tc(conn)
+except Exception as e:
+    st.error(f"❌ No se pudo conectar a Supabase (PostgreSQL): {e}")
+    st.stop()
 
 TARIFAS_IVA_CR = {
     "IVA 13% (General)": 0.13,
@@ -518,95 +429,77 @@ def _estado_secrets_sheets():
         try:
             todas_subclaves = _recolectar_claves_recursivas(st.secrets["connections"], "connections")
             pistas = {
-                "spreadsheet",
-                "spreadsheet_id",
-                "url",
-                "private_key",
-                "client_email",
-                "service_account",
-                "gsheets",
-                "sheets",
-                "credentials",
+                "spreadsheet", "spreadsheet_id", "url", "private_key",
+                "client_email", "service_account", "gsheets", "sheets", "credentials",
             }
             if any(p in c for c in todas_subclaves for p in pistas):
                 tiene_gcp = True
         except Exception:
             pass
-
     return tiene_gcp, sorted(keys)
 
 
 def obtener_empresas(conn):
     asegurar_columna_activa_empresas(conn)
-    df = pd.read_sql_query(
-        "SELECT * FROM empresas WHERE COALESCE(activa, 1) = 1 ORDER BY razon_social",
-        conn,
-    )
+    df = leer_df(conn, "SELECT * FROM empresas WHERE COALESCE(activa, 1) = 1 ORDER BY razon_social")
     if df.empty:
-        df = pd.read_sql_query("SELECT * FROM empresas ORDER BY razon_social", conn)
+        df = leer_df(conn, "SELECT * FROM empresas ORDER BY razon_social")
     return df
 
 
 def obtener_todas_empresas(conn):
     asegurar_columna_activa_empresas(conn)
-    return pd.read_sql_query("SELECT * FROM empresas ORDER BY id DESC", conn)
+    return leer_df(conn, "SELECT * FROM empresas ORDER BY id DESC")
 
 
 def obtener_catalogo(conn, empresa_id):
-    return pd.read_sql_query(
+    return leer_df(
+        conn,
         "SELECT id, codigo, nombre, tipo, acepta_movimiento FROM catalogo_cuentas WHERE empresa_id = ? ORDER BY codigo",
-        conn, params=(int(empresa_id),),
+        (int(empresa_id),),
     )
 
 
 def obtener_alias_codigos(conn, empresa_id):
-    df = pd.read_sql_query(
+    df = leer_df(
+        conn,
         "SELECT codigo_origen, codigo_destino FROM alias_codigos_cuenta WHERE empresa_id = ?",
-        conn, params=(int(empresa_id),),
+        (int(empresa_id),),
     )
     return {str(r["codigo_origen"]).strip(): str(r["codigo_destino"]).strip() for _, r in df.iterrows()}
 
 
 def _auditar_asientos_descuadrados(conn, empresa_id):
-    return pd.read_sql_query(
+    return leer_df(
+        conn,
         """
         SELECT ac.num_asiento AS "Asiento", ac.fecha AS "Fecha", ac.concepto AS "Concepto",
-               ROUND(COALESCE(SUM(ad.debe), 0.0), 2) AS "Debe (₡)",
-               ROUND(COALESCE(SUM(ad.haber), 0.0), 2) AS "Haber (₡)",
-               ROUND(COALESCE(SUM(ad.debe), 0.0) - COALESCE(SUM(ad.haber), 0.0), 2) AS "Diferencia"
+               ROUND(COALESCE(SUM(ad.debe), 0.0)::numeric, 2) AS "Debe (₡)",
+               ROUND(COALESCE(SUM(ad.haber), 0.0)::numeric, 2) AS "Haber (₡)",
+               ROUND((COALESCE(SUM(ad.debe), 0.0) - COALESCE(SUM(ad.haber), 0.0))::numeric, 2) AS "Diferencia"
         FROM asientos_cabecera ac
         LEFT JOIN asientos_detalle ad ON ac.id = ad.asiento_id
         WHERE ac.empresa_id = ?
-        GROUP BY ac.id
-        HAVING ABS("Debe (₡)" - "Haber (₡)") >= 0.02
+        GROUP BY ac.id, ac.num_asiento, ac.fecha, ac.concepto
+        HAVING ABS(COALESCE(SUM(ad.debe), 0.0) - COALESCE(SUM(ad.haber), 0.0)) >= 0.02
         ORDER BY ac.fecha DESC, ac.num_asiento DESC
         """,
-        conn,
-        params=(int(empresa_id),),
+        (int(empresa_id),),
     )
 
 
 def cuenta_tiene_uso_o_saldo(conn, empresa_id, cuenta_id):
-    eid = int(empresa_id)
-    cid = int(cuenta_id)
+    eid, cid = int(empresa_id), int(cuenta_id)
     motivos = []
-
     row_si = conn.execute(
-        """
-        SELECT COUNT(*), COALESCE(SUM(debe), 0.0), COALESCE(SUM(haber), 0.0)
-        FROM saldos_iniciales WHERE empresa_id = ? AND cuenta_id = ?
-        """,
+        "SELECT COUNT(*), COALESCE(SUM(debe), 0.0), COALESCE(SUM(haber), 0.0) FROM saldos_iniciales WHERE empresa_id = ? AND cuenta_id = ?",
         (eid, cid),
     ).fetchone()
-    if row_si and (int(row_si[0]) > 0) and (abs(float(row_si[1])) > 0.005 or abs(float(row_si[2])) > 0.005):
+    if row_si and int(row_si[0]) > 0 and (abs(float(row_si[1])) > 0.005 or abs(float(row_si[2])) > 0.005):
         motivos.append(f"saldo inicial (Debe ₡{float(row_si[1]):,.2f} / Haber ₡{float(row_si[2]):,.2f})")
 
     row_mov = conn.execute(
-        """
-        SELECT COUNT(*), COALESCE(SUM(ad.debe), 0.0), COALESCE(SUM(ad.haber), 0.0)
-        FROM asientos_detalle ad JOIN asientos_cabecera ac ON ad.asiento_id = ac.id
-        WHERE ac.empresa_id = ? AND ad.cuenta_id = ?
-        """,
+        "SELECT COUNT(*) FROM asientos_detalle ad JOIN asientos_cabecera ac ON ad.asiento_id = ac.id WHERE ac.empresa_id = ? AND ad.cuenta_id = ?",
         (eid, cid),
     ).fetchone()
     if row_mov and int(row_mov[0]) > 0:
@@ -626,16 +519,11 @@ def cuenta_tiene_uso_o_saldo(conn, empresa_id, cuenta_id):
     if row_cta and str(row_cta[0] or "").strip():
         cod = str(row_cta[0]).strip()
         row_iva = conn.execute(
-            """
-            SELECT COUNT(*) FROM config_mapeo_iva_empresa
-            WHERE empresa_id = ?
-              AND (TRIM(codigo_cuenta_debe) = ? OR TRIM(codigo_cuenta_base) = ? OR TRIM(codigo_cuenta_iva) = ?)
-            """,
+            "SELECT COUNT(*) FROM config_mapeo_iva_empresa WHERE empresa_id = ? AND (TRIM(codigo_cuenta_debe) = ? OR TRIM(codigo_cuenta_base) = ? OR TRIM(codigo_cuenta_iva) = ?)",
             (eid, cod, cod, cod),
         ).fetchone()
         if row_iva and int(row_iva[0]) > 0:
             motivos.append("mapeo de IVA configurado")
-
     return (len(motivos) > 0), motivos
 
 
@@ -649,17 +537,21 @@ def actualizar_cuenta_catalogo(conn, empresa_id, cuenta_id, codigo_nuevo, nombre
     if not row_orig:
         return False, "No se encontró la cuenta seleccionada."
     cod_ant = str(row_orig[0] or "").strip()
-    duplicado = conn.execute("SELECT id, codigo, nombre FROM catalogo_cuentas WHERE empresa_id = ? AND codigo = ? AND id != ?", (eid, cod_new, cid)).fetchone()
+    duplicado = conn.execute("SELECT id FROM catalogo_cuentas WHERE empresa_id = ? AND codigo = ? AND id != ?", (eid, cod_new, cid)).fetchone()
     if duplicado:
         return False, f"Ya existe otra cuenta con el código '{cod_new}'."
-    cur = conn.cursor()
-    cur.execute("UPDATE catalogo_cuentas SET codigo = ?, nombre = ?, tipo = ?, acepta_movimiento = ? WHERE empresa_id = ? AND id = ?", (cod_new, nom_new, tipo_new, acepta_new, eid, cid))
-    if cod_ant != cod_new:
-        cur.execute("UPDATE asientos_detalle SET cuenta_id = ?, codigo_cuenta_pendiente = '' WHERE TRIM(COALESCE(codigo_cuenta_pendiente, '')) = ? AND asiento_id IN (SELECT id FROM asientos_cabecera WHERE empresa_id = ?)", (cid, cod_ant, eid))
-    if actualizar_global:
-        sincronizar_cuenta_global_a_empresas(conn, cod_new, nom_new, tipo_new, acepta_new)
-    guardar_y_sincronizar(conn)
-    return True, f"Cuenta actualizada a '{cod_new} - {nom_new}'."
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE catalogo_cuentas SET codigo = ?, nombre = ?, tipo = ?, acepta_movimiento = ? WHERE empresa_id = ? AND id = ?", (cod_new, nom_new, tipo_new, acepta_new, eid, cid))
+        if cod_ant != cod_new:
+            cur.execute("UPDATE asientos_detalle SET cuenta_id = ?, codigo_cuenta_pendiente = '' WHERE TRIM(COALESCE(codigo_cuenta_pendiente, '')) = ? AND asiento_id IN (SELECT id FROM asientos_cabecera WHERE empresa_id = ?)", (cid, cod_ant, eid))
+        if actualizar_global:
+            sincronizar_cuenta_global_a_empresas(conn, cod_new, nom_new, tipo_new, acepta_new)
+        guardar_y_sincronizar(conn)
+        return True, f"Cuenta actualizada a '{cod_new} - {nom_new}'."
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error al actualizar cuenta: {e}"
 
 
 def eliminar_cuenta_segura(conn, empresa_id, cuenta_id):
@@ -671,83 +563,15 @@ def eliminar_cuenta_segura(conn, empresa_id, cuenta_id):
     return True, "Cuenta eliminada del catálogo de la empresa."
 
 
-def sincronizar_catalogo_espejo_seguro(conn, empresa_origen_id, excluir_sin_uso_si_falta_en_origen=True):
-    df_orig = obtener_catalogo(conn, empresa_origen_id)
-    if df_orig.empty:
-        return {"actualizadas": 0, "eliminadas": 0, "bloqueadas": []}
-    codigos_origen = {str(r["codigo"]).strip() for _, r in df_orig.iterrows()}
-    cur = conn.cursor()
-    actualizadas = eliminadas = 0
-    bloqueadas = []
-    for _, r in df_orig.iterrows():
-        sincronizar_cuenta_global_a_empresas(conn, r["codigo"], r["nombre"], r["tipo"], int(r["acepta_movimiento"]))
-        actualizadas += 1
-    if excluir_sin_uso_si_falta_en_origen:
-        for eid, razon in cur.execute("SELECT id, razon_social FROM empresas WHERE id != ?", (int(empresa_origen_id),)).fetchall():
-            for cid, cod, nom in cur.execute("SELECT id, codigo, nombre FROM catalogo_cuentas WHERE empresa_id = ?", (int(eid),)).fetchall():
-                cod_s = str(cod or "").strip()
-                if cod_s not in codigos_origen:
-                    uso, motivos = cuenta_tiene_uso_o_saldo(conn, eid, cid)
-                    if uso:
-                        bloqueadas.append(f"{razon} — {cod_s} ({nom}): {', '.join(motivos)}")
-                    else:
-                        cur.execute("DELETE FROM catalogo_cuentas WHERE empresa_id = ? AND id = ?", (int(eid), int(cid)))
-                        eliminadas += 1
-    guardar_y_sincronizar(conn)
-    return {"actualizadas": actualizadas, "eliminadas": eliminadas, "bloqueadas": bloqueadas}
-
-
-def corregir_codigo_en_cascada(conn, empresa_id, codigo_erroneo, codigo_destino, guardar_regla_permanente=True, aplicar_a_todas_empresas=False):
-    cod_err, cod_dst = str(codigo_erroneo or "").strip(), str(codigo_destino or "").strip()
-    if not cod_err or not cod_dst or cod_err == cod_dst:
-        return False, "Revise el código erróneo y el destino."
-    empresas_ids = [int(r[0]) for r in conn.execute("SELECT id FROM empresas").fetchall()] if aplicar_a_todas_empresas else [int(empresa_id)]
-    cur = conn.cursor()
-    lineas_actualizadas = mapeos_actualizados = 0
-    for eid in empresas_ids:
-        row_cta = cur.execute("SELECT id FROM catalogo_cuentas WHERE empresa_id = ? AND codigo = ?", (eid, cod_dst)).fetchone()
-        if not row_cta:
-            return False, f"El código destino '{cod_dst}' no existe en la empresa ID {eid}."
-        cid_dst = int(row_cta[0])
-        if guardar_regla_permanente:
-            cur.execute("INSERT INTO alias_codigos_cuenta (empresa_id, codigo_origen, codigo_destino) VALUES (?, ?, ?) ON CONFLICT(empresa_id, codigo_origen) DO UPDATE SET codigo_destino = excluded.codigo_destino", (eid, cod_err, cod_dst))
-        res_det = cur.execute("UPDATE asientos_detalle SET cuenta_id = ?, codigo_cuenta_pendiente = '' WHERE TRIM(COALESCE(codigo_cuenta_pendiente, '')) = ? AND asiento_id IN (SELECT id FROM asientos_cabecera WHERE empresa_id = ?)", (cid_dst, cod_err, eid))
-        lineas_actualizadas += int(res_det.rowcount or 0)
-        res_map = cur.execute("UPDATE config_mapeo_iva_empresa SET codigo_cuenta_debe = CASE WHEN TRIM(codigo_cuenta_debe) = ? THEN ? ELSE codigo_cuenta_debe END, codigo_cuenta_base = CASE WHEN TRIM(codigo_cuenta_base) = ? THEN ? ELSE codigo_cuenta_base END, codigo_cuenta_iva = CASE WHEN TRIM(codigo_cuenta_iva) = ? THEN ? ELSE codigo_cuenta_iva END WHERE empresa_id = ?", (cod_err, cod_dst, cod_err, cod_dst, cod_err, cod_dst, eid))
-        mapeos_actualizados += int(res_map.rowcount or 0)
-    guardar_y_sincronizar(conn)
-    return True, f"Corrección aplicada: {lineas_actualizadas} línea(s) y {mapeos_actualizados} mapeo(s) IVA."
-
-
-def obtener_mapeo_iva_guardado(conn, empresa_id):
-    df = pd.read_sql_query("SELECT tarifa_key, codigo_cuenta_debe, codigo_cuenta_base, codigo_cuenta_iva, modo_calculo, prefijo_concepto FROM config_mapeo_iva_empresa WHERE empresa_id = ?", conn, params=(int(empresa_id),))
-    return {str(r["tarifa_key"]): {"debe": str(r["codigo_cuenta_debe"] or "").strip(), "base": str(r["codigo_cuenta_base"] or "").strip(), "iva": str(r["codigo_cuenta_iva"] or "").strip(), "modo_calculo": str(r["modo_calculo"] or "").strip(), "prefijo_concepto": str(r["prefijo_concepto"] or "").strip()} for _, r in df.iterrows()}
-
-
-def guardar_mapeo_iva_empresa(conn, empresa_id, filas_mapeo, modo_calculo, prefijo_concepto, copiar_a_todas=False):
-    empresas_ids = [int(r[0]) for r in conn.execute("SELECT id FROM empresas").fetchall()] if copiar_a_todas else [int(empresa_id)]
-    cur = conn.cursor()
-    for eid in empresas_ids:
-        for tk, vals in filas_mapeo.items():
-            cur.execute("INSERT INTO config_mapeo_iva_empresa (empresa_id, tarifa_key, codigo_cuenta_debe, codigo_cuenta_base, codigo_cuenta_iva, modo_calculo, prefijo_concepto) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(empresa_id, tarifa_key) DO UPDATE SET codigo_cuenta_debe = excluded.codigo_cuenta_debe, codigo_cuenta_base = excluded.codigo_cuenta_base, codigo_cuenta_iva = excluded.codigo_cuenta_iva, modo_calculo = excluded.modo_calculo, prefijo_concepto = excluded.prefijo_concepto", (eid, tk, str(vals.get("debe") or "").strip(), str(vals.get("base") or "").strip(), str(vals.get("iva") or "").strip(), str(modo_calculo or "").strip(), str(prefijo_concepto or "").strip()))
-    guardar_y_sincronizar(conn)
-
-
-def _indice_cuenta_por_codigo(lista_ctas, mapa_lbl_a_cod, codigo_buscado, fallback=0):
-    if not codigo_buscado:
-        return fallback
-    for i, lbl in enumerate(lista_ctas):
-        if mapa_lbl_a_cod.get(lbl) == codigo_buscado:
-            return i
-    return fallback
-
-
 def sincronizar_cuenta_global_a_empresas(conn, codigo, nombre, tipo, acepta_movimiento=1):
     cod, nom, tp, acepta = str(codigo or "").strip(), str(nombre or "").strip(), str(tipo or "").strip(), int(acepta_movimiento)
     if not cod or not nom:
         return 0
     cur = conn.cursor()
-    cur.execute("INSERT INTO plantilla_catalogo_cuentas (codigo, nombre, tipo, acepta_movimiento) VALUES (?, ?, ?, ?) ON CONFLICT(codigo) DO UPDATE SET nombre = excluded.nombre, tipo = excluded.tipo, acepta_movimiento = excluded.acepta_movimiento", (cod, nom, tp, acepta))
+    cur.execute(
+        "INSERT INTO plantilla_catalogo_cuentas (codigo, nombre, tipo, acepta_movimiento) VALUES (?, ?, ?, ?) ON CONFLICT(codigo) DO UPDATE SET nombre = EXCLUDED.nombre, tipo = EXCLUDED.tipo, acepta_movimiento = EXCLUDED.acepta_movimiento",
+        (cod, nom, tp, acepta),
+    )
     empresas_ids = [int(r[0]) for r in cur.execute("SELECT id FROM empresas").fetchall()]
     afectadas = 0
     for eid in empresas_ids:
@@ -767,27 +591,140 @@ def sincronizar_catalogo_completo_a_todas_empresas(conn, empresa_origen_id):
     df_cat = obtener_catalogo(conn, empresa_origen_id)
     if df_cat.empty:
         return 0, 0
-    nuevas = sum(sincronizar_cuenta_global_a_empresas(conn, r["codigo"], r["nombre"], r["tipo"], int(r["acepta_movimiento"])) for _, r in df_cat.iterrows())
-    guardar_y_sincronizar(conn)
-    return len(df_cat), nuevas
+    try:
+        nuevas = sum(sincronizar_cuenta_global_a_empresas(conn, r["codigo"], r["nombre"], r["tipo"], int(r["acepta_movimiento"])) for _, r in df_cat.iterrows())
+        guardar_y_sincronizar(conn)
+        return len(df_cat), nuevas
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def sincronizar_catalogo_espejo_seguro(conn, empresa_origen_id, excluir_sin_uso_si_falta_en_origen=True):
+    df_orig = obtener_catalogo(conn, empresa_origen_id)
+    if df_orig.empty:
+        return {"actualizadas": 0, "eliminadas": 0, "bloqueadas": []}
+    codigos_origen = {str(r["codigo"]).strip() for _, r in df_orig.iterrows()}
+    cur = conn.cursor()
+    actualizadas = eliminadas = 0
+    bloqueadas = []
+    try:
+        for _, r in df_orig.iterrows():
+            sincronizar_cuenta_global_a_empresas(conn, r["codigo"], r["nombre"], r["tipo"], int(r["acepta_movimiento"]))
+            actualizadas += 1
+        if excluir_sin_uso_si_falta_en_origen:
+            for eid, razon in cur.execute("SELECT id, razon_social FROM empresas WHERE id != ?", (int(empresa_origen_id),)).fetchall():
+                for cid, cod, nom in cur.execute("SELECT id, codigo, nombre FROM catalogo_cuentas WHERE empresa_id = ?", (int(eid),)).fetchall():
+                    cod_s = str(cod or "").strip()
+                    if cod_s not in codigos_origen:
+                        uso, motivos = cuenta_tiene_uso_o_saldo(conn, eid, cid)
+                        if uso:
+                            bloqueadas.append(f"{razon} — {cod_s} ({nom}): {', '.join(motivos)}")
+                        else:
+                            cur.execute("DELETE FROM catalogo_cuentas WHERE empresa_id = ? AND id = ?", (int(eid), int(cid)))
+                            eliminadas += 1
+        guardar_y_sincronizar(conn)
+    except Exception:
+        conn.rollback()
+        raise
+    return {"actualizadas": actualizadas, "eliminadas": eliminadas, "bloqueadas": bloqueadas}
+
+
+def corregir_codigo_en_cascada(conn, empresa_id, codigo_erroneo, codigo_destino, guardar_regla_permanente=True, aplicar_a_todas_empresas=False):
+    cod_err, cod_dst = str(codigo_erroneo or "").strip(), str(codigo_destino or "").strip()
+    if not cod_err or not cod_dst or cod_err == cod_dst:
+        return False, "Revise el código erróneo y el destino."
+    empresas_ids = [int(r[0]) for r in conn.execute("SELECT id FROM empresas").fetchall()] if aplicar_a_todas_empresas else [int(empresa_id)]
+    cur = conn.cursor()
+    lineas_actualizadas = mapeos_actualizados = 0
+    try:
+        for eid in empresas_ids:
+            row_cta = cur.execute("SELECT id FROM catalogo_cuentas WHERE empresa_id = ? AND codigo = ?", (eid, cod_dst)).fetchone()
+            if not row_cta:
+                conn.rollback()
+                return False, f"El código destino '{cod_dst}' no existe en la empresa ID {eid}."
+            cid_dst = int(row_cta[0])
+            if guardar_regla_permanente:
+                cur.execute(
+                    "INSERT INTO alias_codigos_cuenta (empresa_id, codigo_origen, codigo_destino) VALUES (?, ?, ?) ON CONFLICT(empresa_id, codigo_origen) DO UPDATE SET codigo_destino = EXCLUDED.codigo_destino",
+                    (eid, cod_err, cod_dst),
+                )
+            res_det = cur.execute(
+                "UPDATE asientos_detalle SET cuenta_id = ?, codigo_cuenta_pendiente = '' WHERE TRIM(COALESCE(codigo_cuenta_pendiente, '')) = ? AND asiento_id IN (SELECT id FROM asientos_cabecera WHERE empresa_id = ?)",
+                (cid_dst, cod_err, eid),
+            )
+            lineas_actualizadas += int(res_det.rowcount or 0)
+            res_map = cur.execute(
+                "UPDATE config_mapeo_iva_empresa SET codigo_cuenta_debe = CASE WHEN TRIM(codigo_cuenta_debe) = ? THEN ? ELSE codigo_cuenta_debe END, codigo_cuenta_base = CASE WHEN TRIM(codigo_cuenta_base) = ? THEN ? ELSE codigo_cuenta_base END, codigo_cuenta_iva = CASE WHEN TRIM(codigo_cuenta_iva) = ? THEN ? ELSE codigo_cuenta_iva END WHERE empresa_id = ?",
+                (cod_err, cod_dst, cod_err, cod_dst, cod_err, cod_dst, eid),
+            )
+            mapeos_actualizados += int(res_map.rowcount or 0)
+        guardar_y_sincronizar(conn)
+        return True, f"Corrección aplicada: {lineas_actualizadas} línea(s) y {mapeos_actualizados} mapeo(s) IVA."
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error en cascada: {e}"
+
+
+def obtener_mapeo_iva_guardado(conn, empresa_id):
+    df = leer_df(conn, "SELECT tarifa_key, codigo_cuenta_debe, codigo_cuenta_base, codigo_cuenta_iva, modo_calculo, prefijo_concepto FROM config_mapeo_iva_empresa WHERE empresa_id = ?", (int(empresa_id),))
+    return {
+        str(r["tarifa_key"]): {
+            "debe": str(r["codigo_cuenta_debe"] or "").strip(),
+            "base": str(r["codigo_cuenta_base"] or "").strip(),
+            "iva": str(r["codigo_cuenta_iva"] or "").strip(),
+            "modo_calculo": str(r["modo_calculo"] or "").strip(),
+            "prefijo_concepto": str(r["prefijo_concepto"] or "").strip(),
+        }
+        for _, r in df.iterrows()
+    }
+
+
+def guardar_mapeo_iva_empresa(conn, empresa_id, filas_mapeo, modo_calculo, prefijo_concepto, copiar_a_todas=False):
+    empresas_ids = [int(r[0]) for r in conn.execute("SELECT id FROM empresas").fetchall()] if copiar_a_todas else [int(empresa_id)]
+    cur = conn.cursor()
+    try:
+        for eid in empresas_ids:
+            for tk, vals in filas_mapeo.items():
+                cur.execute(
+                    "INSERT INTO config_mapeo_iva_empresa (empresa_id, tarifa_key, codigo_cuenta_debe, codigo_cuenta_base, codigo_cuenta_iva, modo_calculo, prefijo_concepto) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(empresa_id, tarifa_key) DO UPDATE SET codigo_cuenta_debe = EXCLUDED.codigo_cuenta_debe, codigo_cuenta_base = EXCLUDED.codigo_cuenta_base, codigo_cuenta_iva = EXCLUDED.codigo_cuenta_iva, modo_calculo = EXCLUDED.modo_calculo, prefijo_concepto = EXCLUDED.prefijo_concepto",
+                    (eid, tk, str(vals.get("debe") or "").strip(), str(vals.get("base") or "").strip(), str(vals.get("iva") or "").strip(), str(modo_calculo or "").strip(), str(prefijo_concepto or "").strip()),
+                )
+        guardar_y_sincronizar(conn)
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def _indice_cuenta_por_codigo(lista_ctas, mapa_lbl_a_cod, codigo_buscado, fallback=0):
+    if not codigo_buscado:
+        return fallback
+    for i, lbl in enumerate(lista_ctas):
+        if mapa_lbl_a_cod.get(lbl) == codigo_buscado:
+            return i
+    return fallback
 
 
 def crear_cuenta_catalogo(conn, empresa_id, codigo, nombre, tipo, acepta_movimiento=1, global_todas_empresas=True):
     cod, nom = str(codigo or "").strip(), str(nombre or "").strip()
     if not cod or not nom:
         return False, "El código y el nombre son obligatorios."
-    if global_todas_empresas:
-        nuevas = sincronizar_cuenta_global_a_empresas(conn, cod, nom, tipo, acepta_movimiento)
+    try:
+        if global_todas_empresas:
+            nuevas = sincronizar_cuenta_global_a_empresas(conn, cod, nom, tipo, acepta_movimiento)
+            guardar_y_sincronizar(conn)
+            return True, f"Cuenta '{cod} - {nom}' guardada como global ({nuevas} empresa(s) nueva(s))."
+        if not leer_df(conn, "SELECT id FROM catalogo_cuentas WHERE empresa_id = ? AND codigo = ?", (int(empresa_id), cod)).empty:
+            return False, f"El código '{cod}' ya existe."
+        cur = conn.cursor()
+        cur.execute("INSERT INTO catalogo_cuentas (empresa_id, codigo, nombre, tipo, acepta_movimiento) VALUES (?, ?, ?, ?, ?)", (int(empresa_id), cod, nom, str(tipo).strip(), int(acepta_movimiento)))
+        cid = cur.lastrowid
+        cur.execute("UPDATE asientos_detalle SET cuenta_id = ?, codigo_cuenta_pendiente = '' WHERE codigo_cuenta_pendiente = ? AND asiento_id IN (SELECT id FROM asientos_cabecera WHERE empresa_id = ?)", (int(cid), cod, int(empresa_id)))
         guardar_y_sincronizar(conn)
-        return True, f"Cuenta '{cod} - {nom}' guardada como global ({nuevas} empresa(s) nueva(s))."
-    if not pd.read_sql_query("SELECT id FROM catalogo_cuentas WHERE empresa_id = ? AND codigo = ?", conn, params=(int(empresa_id), cod)).empty:
-        return False, f"El código '{cod}' ya existe."
-    cur = conn.cursor()
-    cur.execute("INSERT INTO catalogo_cuentas (empresa_id, codigo, nombre, tipo, acepta_movimiento) VALUES (?, ?, ?, ?, ?)", (int(empresa_id), cod, nom, str(tipo).strip(), int(acepta_movimiento)))
-    cid = cur.lastrowid
-    cur.execute("UPDATE asientos_detalle SET cuenta_id = ?, codigo_cuenta_pendiente = '' WHERE codigo_cuenta_pendiente = ? AND asiento_id IN (SELECT id FROM asientos_cabecera WHERE empresa_id = ?)", (int(cid), cod, int(empresa_id)))
-    guardar_y_sincronizar(conn)
-    return True, f"Cuenta '{cod} - {nom}' creada."
+        return True, f"Cuenta '{cod} - {nom}' creada."
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error al crear cuenta: {e}"
 
 
 def renderizar_bloque_correccion_cascada(conn, empresa_id, codigos_detectados=None, key_prefix="cascada", titulo="🛠️ Corregir Código Inconsistente en Cascada", expanded=False):
@@ -1021,9 +958,10 @@ def _buscar_asientos_diarios_previos(conn, empresa_id, fechas_lista, tipo_asient
         return pd.DataFrame(columns=["id", "num_asiento", "fecha", "tipo_asiento", "concepto", "monto_debe"])
     fechas_str = sorted({str(f) for f in fechas_lista})
     ph = ",".join(["?"] * len(fechas_str))
-    return pd.read_sql_query(
-        f"SELECT ac.id, ac.num_asiento, ac.fecha, ac.tipo_asiento, ac.concepto, COALESCE(SUM(ad.debe), 0.0) AS monto_debe FROM asientos_cabecera ac LEFT JOIN asientos_detalle ad ON ac.id = ad.asiento_id WHERE ac.empresa_id = ? AND ac.num_comprobante LIKE 'MOV-%' AND ac.fecha IN ({ph}) GROUP BY ac.id ORDER BY ac.fecha ASC, ac.num_asiento ASC",
-        conn, params=[int(empresa_id)] + fechas_str,
+    return leer_df(
+        conn,
+        f"SELECT ac.id, ac.num_asiento, ac.fecha, ac.tipo_asiento, ac.concepto, COALESCE(SUM(ad.debe), 0.0) AS monto_debe FROM asientos_cabecera ac LEFT JOIN asientos_detalle ad ON ac.id = ad.asiento_id WHERE ac.empresa_id = ? AND ac.num_comprobante LIKE 'MOV-%' AND ac.fecha IN ({ph}) GROUP BY ac.id, ac.num_asiento, ac.fecha, ac.tipo_asiento, ac.concepto ORDER BY ac.fecha ASC, ac.num_asiento ASC",
+        [int(empresa_id)] + fechas_str,
     )
 
 
@@ -1055,8 +993,11 @@ def _convertir_serie_a_crc(conn, df_work, col_serie_nombre, col_moneda, col_tc, 
                     tc_val = float(tc_cand)
             if tc_val is None:
                 if f_dt not in cache_tc_fecha:
-                    tc_b, _ = tc_bccr.obtener_tc_bccr(conn, f_dt, tipo_tc="compra")
-                    cache_tc_fecha[f_dt] = float(tc_b) if (tc_b and tc_b > 0) else 510.0
+                    if _es_postgres(conn):
+                        cache_tc_fecha[f_dt] = 510.0
+                    else:
+                        tc_b, _ = tc_bccr.obtener_tc_bccr(conn, f_dt, tipo_tc="compra")
+                        cache_tc_fecha[f_dt] = float(tc_b) if (tc_b and tc_b > 0) else 510.0
                 tc_val = cache_tc_fecha[f_dt]
             out_c.append(round(m * tc_val, 2))
             out_u.append(round(m, 2))
@@ -1130,110 +1071,115 @@ def importar_movimientos_diarios_multiconcepto(
     cur = conn.cursor()
     huellas = {r[0] for r in cur.execute("SELECT huella_origen FROM asientos_cabecera WHERE empresa_id = ? AND huella_origen IS NOT NULL", (int(empresa_id),)).fetchall()}
     reemplazados = 0
-    if modo_reemplazar and not df_prev.empty:
-        ids_b = [int(x) for x in df_prev["id"].tolist()]
-        huellas -= {r[0] for r in cur.execute(f"SELECT huella_origen FROM asientos_cabecera WHERE id IN ({','.join(['?']*len(ids_b))}) AND huella_origen IS NOT NULL", ids_b).fetchall()}
-        reemplazados = _eliminar_asientos_por_ids(conn, ids_b)
-        conn.commit()
+    try:
+        if modo_reemplazar and not df_prev.empty:
+            ids_b = [int(x) for x in df_prev["id"].tolist()]
+            huellas -= {r[0] for r in cur.execute(f"SELECT huella_origen FROM asientos_cabecera WHERE id IN ({','.join(['?']*len(ids_b))}) AND huella_origen IS NOT NULL", ids_b).fetchall()}
+            reemplazados = _eliminar_asientos_por_ids(conn, ids_b)
+            conn.commit()
 
-    sig_num = int(cur.execute("SELECT COALESCE(MAX(num_asiento), 0) FROM asientos_cabecera WHERE empresa_id = ?", (int(empresa_id),)).fetchone()[0]) + 1
-    ahora = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    creados = omitidos = pend_total = 0
-    tot_debe_g = 0.0
-    tasa_map = {"13%": 0.13, "4%": 0.04, "2%": 0.02, "1%": 0.01, "EXENTO": 0.0, "SIN_IVA": 0.0}
+        sig_num = int(cur.execute("SELECT COALESCE(MAX(num_asiento), 0) FROM asientos_cabecera WHERE empresa_id = ?", (int(empresa_id),)).fetchone()[0]) + 1
+        ahora = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        creados = omitidos = pend_total = 0
+        tot_debe_g = 0.0
+        tasa_map = {"13%": 0.13, "4%": 0.04, "2%": 0.02, "1%": 0.01, "EXENTO": 0.0, "SIN_IVA": 0.0}
 
-    for fecha_dia, grp in df_work.groupby("_fecha_dt", sort=True):
-        f_str = str(fecha_dia)
-        if not modo_reemplazar and f_str in fechas_prev:
-            omitidos += 1
-            continue
-        cant = len(grp)
-        tot_desc = round(float(grp["_desc_crc"].sum()), 2)
-        tot_otro = round(float(grp["_otro_crc"].sum()), 2)
-        tot_b = tot_i = tot_u = 0.0
-        desg, l_debe, l_haber = [], [], []
-        debes_t = set()
-        for tk in tarifa_keys:
-            cfg = (config_tarifas_iva or {}).get(tk, {})
-            b_tk = round(float(grp[f"_base_{tk}"].sum()), 2)
-            ic_tk = round(float(grp[f"_iva_col_{tk}"].sum()), 2)
-            u_tk = round(float((grp[f"_base_usd_{tk}"] + grp[f"_iva_usd_{tk}"]).sum()), 2)
-            tot_u = round(tot_u + u_tk, 2)
-            iva_tk = 0.0 if tk in ("EXENTO", "SIN_IVA") else (ic_tk if (cfg.get("col_iva") and cfg.get("col_iva") != "(Ninguna)" and ic_tk > 0) else round(b_tk * tasa_map[tk], 2)) if modo_calculo.startswith("Base gravada + IVA calculado") else ic_tk
-            if b_tk == 0 and iva_tk == 0:
+        for fecha_dia, grp in df_work.groupby("_fecha_dt", sort=True):
+            f_str = str(fecha_dia)
+            if not modo_reemplazar and f_str in fechas_prev:
+                omitidos += 1
                 continue
-            tot_b = round(tot_b + b_tk, 2)
-            tot_i = round(tot_i + iva_tk, 2)
-            if cfg.get("cuenta_debe_id"):
-                debes_t.add(int(cfg["cuenta_debe_id"]))
-            if iva_tk > 0:
-                desg.append(f"IVA {tk} ₡ {iva_tk:,.2f}")
-                l_haber.append((cfg.get("cuenta_iva_id"), iva_tk, 0.0, f"IVA {tk}", ""))
-            if b_tk > 0:
-                if col_cta_fila:
-                    for (cb_id, cp), sub in grp.groupby(["_cta_base_id", "_cod_pendiente"], dropna=False):
-                        mb = round(float(sub[f"_base_{tk}"].sum()), 2)
-                        if mb > 0:
-                            cf = int(cb_id) if pd.notna(cb_id) else None
-                            ps = "" if cf is not None else str(cp or "")
-                            if cf is None:
-                                pend_total += 1
-                            l_haber.append((cf, mb, 0.0, tk, ps))
-                else:
-                    l_haber.append((int(cfg.get("cuenta_base_id") or cta_ingreso_haber_id), b_tk, 0.0, tk, ""))
-        if tot_b == 0 and tot_i == 0 and tot_desc == 0 and tot_otro == 0 and not extras_fijos:
-            continue
-        tot_d = round(tot_b + tot_i - tot_desc, 2)
-        cta_d_f = next(iter(debes_t)) if len(debes_t) == 1 else int(cta_cobro_debe_id)
-        if tot_d > 0:
-            l_debe.append((cta_d_f, tot_d, tot_u, "Total cobrado", ""))
-        if tot_desc > 0:
-            l_debe.append((int(cta_descuento_id) if cta_descuento_id else None, tot_desc, 0.0, "Descuento", ""))
-        if abs(tot_otro) > 0:
-            (l_debe if lado_otro == "Debe" else l_haber).append((int(cta_otro_id) if cta_otro_id else None, round(abs(tot_otro), 2), 0.0, "Otro", ""))
-        for ext in extras_fijos:
-            (l_debe if ext["lado"] == "Debe" else l_haber).append((ext["cuenta_id"], ext["monto_crc"], 0.0, ext["descripcion"], ""))
-        sd, sh = round(sum(x[1] for x in l_debe), 2), round(sum(x[1] for x in l_haber), 2)
-        if abs(sd - sh) >= 0.02:
-            continue
-        if abs(sd - sh) > 0 and l_haber:
-            cu, mu, uu, tu, pu = l_haber[-1]
-            l_haber[-1] = (cu, round(mu + (sd - sh), 2), uu, tu, pu)
-            sh = round(sum(x[1] for x in l_haber), 2)
-        tc_p = round(float(grp["_tc_13%"].mean()), 4)
-        concepto = f"{prefijo_concepto} {fecha_dia} ({cant} mov.)" + (f" [{' | '.join(desg)}]" if desg else "")
-        huella = _calcular_huella_diaria_detallada(empresa_id, fecha_dia, {"movs": cant, "debe": sd, "haber": sh, "concepto": concepto})
-        if not modo_reemplazar and huella in huellas:
-            omitidos += 1
-            continue
-        cur.execute(
-            "INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro, fecha_comprobante, forma_pago, num_comprobante, num_cheque, usuario_creacion, moneda_dig, tipo_cambio_bccr, modalidad_tc, huella_origen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (int(empresa_id), sig_num, f_str, fecha_dia.strftime("%Y-%m"), concepto, tipo_asiento_sel, ahora, f_str, "Consolidado Diario", f"MOV-{fecha_dia.strftime('%Y%m%d')}", "", str(usuario_crea).strip(), "USD" if tot_u > 0 else "CRC", tc_p, "BCCR/Acumulado" if tot_u > 0 else "N/A", huella),
-        )
-        aid = cur.lastrowid
-        validos = set(mapa_cod.values())
-        for cid, mc, mu, ti, cp in l_debe:
-            if mc > 0:
-                cs = int(cid) if (cid is not None and int(cid) in validos) else None
-                cur.execute("INSERT INTO asientos_detalle (asiento_id, cuenta_id, codigo_cuenta_pendiente, tarifa_iva, debe, haber, conciliado, moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado) VALUES (?, ?, ?, ?, ?, 0.0, 0, ?, ?, 0.0, ?)", (aid, cs, "" if cs else str(cp or ""), ti, mc, "USD" if tot_u > 0 else "CRC", mu, tc_p))
-        for cid, mc, mu, ti, cp in l_haber:
-            if mc > 0:
-                cs = int(cid) if (cid is not None and int(cid) in validos) else None
-                cur.execute("INSERT INTO asientos_detalle (asiento_id, cuenta_id, codigo_cuenta_pendiente, tarifa_iva, debe, haber, conciliado, moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado) VALUES (?, ?, ?, ?, 0.0, ?, 0, ?, ?, 0.0, ?)", (aid, cs, "" if cs else str(cp or ""), ti, mc, "USD" if tot_u > 0 else "CRC", mu, tc_p))
-        huellas.add(huella)
-        sig_num += 1
-        creados += 1
-        tot_debe_g = round(tot_debe_g + sd, 2)
+            cant = len(grp)
+            tot_desc = round(float(grp["_desc_crc"].sum()), 2)
+            tot_otro = round(float(grp["_otro_crc"].sum()), 2)
+            tot_b = tot_i = tot_u = 0.0
+            desg, l_debe, l_haber = [], [], []
+            debes_t = set()
+            for tk in tarifa_keys:
+                cfg = (config_tarifas_iva or {}).get(tk, {})
+                b_tk = round(float(grp[f"_base_{tk}"].sum()), 2)
+                ic_tk = round(float(grp[f"_iva_col_{tk}"].sum()), 2)
+                u_tk = round(float((grp[f"_base_usd_{tk}"] + grp[f"_iva_usd_{tk}"]).sum()), 2)
+                tot_u = round(tot_u + u_tk, 2)
+                iva_tk = 0.0 if tk in ("EXENTO", "SIN_IVA") else (ic_tk if (cfg.get("col_iva") and cfg.get("col_iva") != "(Ninguna)" and ic_tk > 0) else round(b_tk * tasa_map[tk], 2)) if modo_calculo.startswith("Base gravada + IVA calculado") else ic_tk
+                if b_tk == 0 and iva_tk == 0:
+                    continue
+                tot_b = round(tot_b + b_tk, 2)
+                tot_i = round(tot_i + iva_tk, 2)
+                if cfg.get("cuenta_debe_id"):
+                    debes_t.add(int(cfg["cuenta_debe_id"]))
+                if iva_tk > 0:
+                    desg.append(f"IVA {tk} ₡ {iva_tk:,.2f}")
+                    l_haber.append((cfg.get("cuenta_iva_id"), iva_tk, 0.0, f"IVA {tk}", ""))
+                if b_tk > 0:
+                    if col_cta_fila:
+                        for (cb_id, cp), sub in grp.groupby(["_cta_base_id", "_cod_pendiente"], dropna=False):
+                            mb = round(float(sub[f"_base_{tk}"].sum()), 2)
+                            if mb > 0:
+                                cf = int(cb_id) if pd.notna(cb_id) else None
+                                ps = "" if cf is not None else str(cp or "")
+                                if cf is None:
+                                    pend_total += 1
+                                l_haber.append((cf, mb, 0.0, tk, ps))
+                    else:
+                        l_haber.append((int(cfg.get("cuenta_base_id") or cta_ingreso_haber_id), b_tk, 0.0, tk, ""))
+            if tot_b == 0 and tot_i == 0 and tot_desc == 0 and tot_otro == 0 and not extras_fijos:
+                continue
+            tot_d = round(tot_b + tot_i - tot_desc, 2)
+            cta_d_f = next(iter(debes_t)) if len(debes_t) == 1 else int(cta_cobro_debe_id)
+            if tot_d > 0:
+                l_debe.append((cta_d_f, tot_d, tot_u, "Total cobrado", ""))
+            if tot_desc > 0:
+                l_debe.append((int(cta_descuento_id) if cta_descuento_id else None, tot_desc, 0.0, "Descuento", ""))
+            if abs(tot_otro) > 0:
+                (l_debe if lado_otro == "Debe" else l_haber).append((int(cta_otro_id) if cta_otro_id else None, round(abs(tot_otro), 2), 0.0, "Otro", ""))
+            for ext in extras_fijos:
+                (l_debe if ext["lado"] == "Debe" else l_haber).append((ext["cuenta_id"], ext["monto_crc"], 0.0, ext["descripcion"], ""))
+            sd, sh = round(sum(x[1] for x in l_debe), 2), round(sum(x[1] for x in l_haber), 2)
+            if abs(sd - sh) >= 0.02:
+                continue
+            if abs(sd - sh) > 0 and l_haber:
+                cu, mu, uu, tu, pu = l_haber[-1]
+                l_haber[-1] = (cu, round(mu + (sd - sh), 2), uu, tu, pu)
+                sh = round(sum(x[1] for x in l_haber), 2)
+            tc_p = round(float(grp["_tc_13%"].mean()), 4)
+            concepto = f"{prefijo_concepto} {fecha_dia} ({cant} mov.)" + (f" [{' | '.join(desg)}]" if desg else "")
+            huella = _calcular_huella_diaria_detallada(empresa_id, fecha_dia, {"movs": cant, "debe": sd, "haber": sh, "concepto": concepto})
+            if not modo_reemplazar and huella in huellas:
+                omitidos += 1
+                continue
+            cur.execute(
+                "INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro, fecha_comprobante, forma_pago, num_comprobante, num_cheque, usuario_creacion, moneda_dig, tipo_cambio_bccr, modalidad_tc, huella_origen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (int(empresa_id), sig_num, f_str, fecha_dia.strftime("%Y-%m"), concepto, tipo_asiento_sel, ahora, f_str, "Consolidado Diario", f"MOV-{fecha_dia.strftime('%Y%m%d')}", "", str(usuario_crea).strip(), "USD" if tot_u > 0 else "CRC", tc_p, "BCCR/Acumulado" if tot_u > 0 else "N/A", huella),
+            )
+            aid = cur.lastrowid
+            validos = set(mapa_cod.values())
+            for cid, mc, mu, ti, cp in l_debe:
+                if mc > 0:
+                    cs = int(cid) if (cid is not None and int(cid) in validos) else None
+                    cur.execute("INSERT INTO asientos_detalle (asiento_id, cuenta_id, codigo_cuenta_pendiente, tarifa_iva, debe, haber, conciliado, moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado) VALUES (?, ?, ?, ?, ?, 0.0, 0, ?, ?, 0.0, ?)", (aid, cs, "" if cs else str(cp or ""), ti, mc, "USD" if tot_u > 0 else "CRC", mu, tc_p))
+            for cid, mc, mu, ti, cp in l_haber:
+                if mc > 0:
+                    cs = int(cid) if (cid is not None and int(cid) in validos) else None
+                    cur.execute("INSERT INTO asientos_detalle (asiento_id, cuenta_id, codigo_cuenta_pendiente, tarifa_iva, debe, haber, conciliado, moneda_origen, monto_usd_debe, monto_usd_haber, tipo_cambio_aplicado) VALUES (?, ?, ?, ?, 0.0, ?, 0, ?, ?, 0.0, ?)", (aid, cs, "" if cs else str(cp or ""), ti, mc, "USD" if tot_u > 0 else "CRC", mu, tc_p))
+            huellas.add(huella)
+            sig_num += 1
+            creados += 1
+            tot_debe_g = round(tot_debe_g + sd, 2)
 
-    if creados > 0 or reemplazados > 0:
-        guardar_y_sincronizar(conn)
-    if creados == 0:
-        return False, f"No se generaron asientos (omitidos: {omitidos})."
-    return True, f"Se registraron {creados} asiento(s) por ₡ {tot_debe_g:,.2f} (reemplazados: {reemplazados}, pendientes: {pend_total})."
+        if creados > 0 or reemplazados > 0:
+            guardar_y_sincronizar(conn)
+        if creados == 0:
+            return False, f"No se generaron asientos (omitidos: {omitidos})."
+        return True, f"Se registraron {creados} asiento(s) por ₡ {tot_debe_g:,.2f} (reemplazados: {reemplazados}, pendientes: {pend_total})."
+    except Exception as e:
+        conn.rollback()
+        return False, f"Error al importar movimientos: {e}"
 
 
 def obtener_detalle_libro_diario_rango(conn, empresa_id, f_desde, f_hasta):
-    return pd.read_sql_query(
+    return leer_df(
+        conn,
         """
         SELECT ac.num_asiento AS "Asiento", ac.fecha AS "Fecha", ac.tipo_asiento AS "Tipo",
                COALESCE(ac.num_comprobante, '') AS "Comprobante", ac.concepto AS "Concepto",
@@ -1244,7 +1190,7 @@ def obtener_detalle_libro_diario_rango(conn, empresa_id, f_desde, f_hasta):
         FROM asientos_cabecera ac JOIN asientos_detalle ad ON ac.id = ad.asiento_id LEFT JOIN catalogo_cuentas c ON ad.cuenta_id = c.id
         WHERE ac.empresa_id = ? AND ac.fecha BETWEEN ? AND ? ORDER BY ac.fecha ASC, ac.num_asiento ASC, ad.id ASC
         """,
-        conn, params=(int(empresa_id), str(f_desde), str(f_hasta)),
+        (int(empresa_id), str(f_desde), str(f_hasta)),
     )
 
 
@@ -1309,11 +1255,9 @@ with st.sidebar:
             "🏛️ Impuesto Renta (D-101)", "🛡️ Respaldos y Nube",
         ],
     )
-    c1, c2 = st.columns(2)
-    if c1.button("⬇️ Nube", use_container_width=True):
-        _sincronizar_sheets_seguro(conn, "bajar"); st.cache_resource.clear(); st.rerun()
-    if c2.button("⬆️ Subir", use_container_width=True):
-        conn.commit(); _sincronizar_sheets_seguro(conn, "subir"); st.rerun()
+    if st.button("🔄 Actualizar desde Supabase", use_container_width=True):
+        st.cache_resource.clear()
+        st.rerun()
 
 if empresa_id:
     renderizar_encabezado_corporativo(empresa_info, subtitulo=menu)
@@ -1335,9 +1279,12 @@ if menu == "🏢 Empresas y Catálogo":
                     cur.execute("INSERT INTO empresas (tipo_contribuyente, cedula, razon_social, activa) VALUES (?, ?, ?, 1)", (tipo, ced.strip(), raz.strip()))
                     eid = cur.lastrowid
                     cur.execute("INSERT INTO catalogo_cuentas (empresa_id, codigo, nombre, tipo, acepta_movimiento) SELECT ?, codigo, nombre, tipo, acepta_movimiento FROM plantilla_catalogo_cuentas", (eid,))
-                    guardar_y_sincronizar(conn); st.success("Empresa creada."); st.rerun()
-                except sqlite3.IntegrityError:
-                    st.error("Cédula duplicada.")
+                    guardar_y_sincronizar(conn)
+                    st.success("Empresa creada.")
+                    st.rerun()
+                except Exception as e:
+                    conn.rollback()
+                    st.error(f"No se pudo crear la empresa (¿cédula duplicada?): {e}")
         st.dataframe(obtener_todas_empresas(conn), use_container_width=True, hide_index=True)
     with tab_cat:
         if empresa_id:
@@ -1346,7 +1293,8 @@ if menu == "🏢 Empresas y Catálogo":
             c_s1, c_s2 = st.columns(2)
             if c_s1.button("🌐 Sincronizar catálogo a todas las empresas"):
                 tc, nc = sincronizar_catalogo_completo_a_todas_empresas(conn, empresa_id)
-                st.success(f"Revisadas {tc}, nuevas {nc}."); st.rerun()
+                st.success(f"Revisadas {tc}, nuevas {nc}.")
+                st.rerun()
             if c_s2.button("🛡️ Sincronizar espejo (protegiendo saldos)"):
                 res = sincronizar_catalogo_espejo_seguro(conn, empresa_id, excluir_sin_uso_si_falta_en_origen=True)
                 st.success(f"Sincronizadas: {res['actualizadas']} | Eliminadas sin uso: {res['eliminadas']}.")
@@ -1361,11 +1309,21 @@ if menu == "🏢 Empresas y Catálogo":
     with tab_plant:
         up = st.file_uploader("Plantilla (.xlsx)", type=["xlsx"])
         if up and st.button("📥 Cargar"):
-            df_p = pd.read_excel(up); df_p.columns = [str(c).strip().lower() for c in df_p.columns]
-            cur = conn.cursor(); cur.execute("DELETE FROM plantilla_catalogo_cuentas")
-            for _, r in df_p.iterrows():
-                cur.execute("INSERT OR REPLACE INTO plantilla_catalogo_cuentas (codigo, nombre, tipo, acepta_movimiento) VALUES (?, ?, ?, ?)", (str(r["codigo"]).strip(), str(r["nombre"]).strip(), str(r["tipo"]).strip(), int(r.get("acepta_movimiento", 1))))
-            guardar_y_sincronizar(conn); st.success("Listo.")
+            try:
+                df_p = pd.read_excel(up)
+                df_p.columns = [str(c).strip().lower() for c in df_p.columns]
+                cur = conn.cursor()
+                cur.execute("DELETE FROM plantilla_catalogo_cuentas")
+                for _, r in df_p.iterrows():
+                    cur.execute(
+                        "INSERT INTO plantilla_catalogo_cuentas (codigo, nombre, tipo, acepta_movimiento) VALUES (?, ?, ?, ?) ON CONFLICT(codigo) DO UPDATE SET nombre = EXCLUDED.nombre, tipo = EXCLUDED.tipo, acepta_movimiento = EXCLUDED.acepta_movimiento",
+                        (str(r["codigo"]).strip(), str(r["nombre"]).strip(), str(r["tipo"]).strip(), int(r.get("acepta_movimiento", 1))),
+                    )
+                guardar_y_sincronizar(conn)
+                st.success("Listo.")
+            except Exception as e:
+                conn.rollback()
+                st.error(f"Error al cargar plantilla: {e}")
 
 elif menu == "💰 Saldos Iniciales" and empresa_id:
     df_mov = obtener_catalogo(conn, empresa_id)
@@ -1378,10 +1336,15 @@ elif menu == "💰 Saldos Iniciales" and empresa_id:
             d = st.number_input("Debe", min_value=0.0, format="%.2f")
             h = st.number_input("Haber", min_value=0.0, format="%.2f")
             if st.form_submit_button("💾 Guardar", type="primary"):
-                cid = opc[cta]
-                conn.execute("DELETE FROM saldos_iniciales WHERE empresa_id = ? AND cuenta_id = ?", (empresa_id, cid))
-                conn.execute("INSERT INTO saldos_iniciales (empresa_id, cuenta_id, fecha_inicio, debe, haber) VALUES (?, ?, ?, ?, ?)", (empresa_id, cid, str(fec), float(d), float(h)))
-                guardar_y_sincronizar(conn); st.success("Guardado.")
+                try:
+                    cid = opc[cta]
+                    conn.execute("DELETE FROM saldos_iniciales WHERE empresa_id = ? AND cuenta_id = ?", (empresa_id, cid))
+                    conn.execute("INSERT INTO saldos_iniciales (empresa_id, cuenta_id, fecha_inicio, debe, haber) VALUES (?, ?, ?, ?, ?)", (empresa_id, cid, str(fec), float(d), float(h)))
+                    guardar_y_sincronizar(conn)
+                    st.success("Guardado.")
+                except Exception as e:
+                    conn.rollback()
+                    st.error(f"Error al guardar saldo inicial: {e}")
 
 elif menu == "📝 Asientos Contables" and empresa_id:
     sub = st.radio("Submenú:", ["✍️ Individual", "📥 Masiva por Día (Excel)", "📖 Libro Diario"], horizontal=True)
@@ -1400,12 +1363,17 @@ elif menu == "📝 Asientos Contables" and empresa_id:
             if st.button("💾 Contabilizar", type="primary"):
                 sd, sh = float(df_ed["Debe"].fillna(0).sum()), float(df_ed["Haber"].fillna(0).sum())
                 if concepto.strip() and abs(sd - sh) < 0.01 and sd > 0:
-                    cur.execute("INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro) VALUES (?, ?, ?, ?, ?, 'Diario', ?)", (empresa_id, num_a, str(fec), fec.strftime("%Y-%m"), concepto.strip(), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-                    aid = cur.lastrowid
-                    for _, r in df_ed.iterrows():
-                        if float(r["Debe"] or 0) > 0 or float(r["Haber"] or 0) > 0:
-                            cur.execute("INSERT INTO asientos_detalle (asiento_id, cuenta_id, debe, haber, conciliado) VALUES (?, ?, ?, ?, 0)", (aid, opc[r["Cuenta"]], float(r["Debe"] or 0), float(r["Haber"] or 0)))
-                    guardar_y_sincronizar(conn); st.success(f"Asiento #{num_a} guardado.")
+                    try:
+                        cur.execute("INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro) VALUES (?, ?, ?, ?, ?, 'Diario', ?)", (empresa_id, num_a, str(fec), fec.strftime("%Y-%m"), concepto.strip(), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                        aid = cur.lastrowid
+                        for _, r in df_ed.iterrows():
+                            if float(r["Debe"] or 0) > 0 or float(r["Haber"] or 0) > 0:
+                                cur.execute("INSERT INTO asientos_detalle (asiento_id, cuenta_id, debe, haber, conciliado) VALUES (?, ?, ?, ?, 0)", (aid, opc[r["Cuenta"]], float(r["Debe"] or 0), float(r["Haber"] or 0)))
+                        guardar_y_sincronizar(conn)
+                        st.success(f"Asiento #{num_a} guardado.")
+                    except Exception as e:
+                        conn.rollback()
+                        st.error(f"Error al contabilizar: {e}")
                 else:
                     st.error("Revise concepto y cuadre.")
     elif sub == "📥 Masiva por Día (Excel)":
@@ -1448,7 +1416,9 @@ elif menu == "📝 Asientos Contables" and empresa_id:
                         map_g[tk] = {"debe": lbl_cod[cd], "base": lbl_cod[cbb], "iva": lbl_cod[cii] if cii else ""}
                 copiar_all = st.checkbox("Copiar mapeo a todas las empresas")
                 if st.button("💾 Guardar Mapeo IVA"):
-                    guardar_mapeo_iva_empresa(conn, empresa_id, map_g, modo, prefijo, copiar_a_todas=copiar_all); st.success("Guardado."); st.rerun()
+                    guardar_mapeo_iva_empresa(conn, empresa_id, map_g, modo, prefijo, copiar_a_todas=copiar_all)
+                    st.success("Guardado.")
+                    st.rerun()
                 pol = st.radio("Si ya existe fecha:", ["Reemplazar asientos existentes de esas fechas", "Omitir fechas ya registradas (solo importar nuevas)"])
                 if st.button("⚡ Contabilizar por Día", type="primary"):
                     guardar_mapeo_iva_empresa(conn, empresa_id, map_g, modo, prefijo, copiar_a_todas=False)
@@ -1458,7 +1428,7 @@ elif menu == "📝 Asientos Contables" and empresa_id:
         renderizar_bloque_correccion_cascada(conn, empresa_id, key_prefix="ld_casc")
         df_desc = _auditar_asientos_descuadrados(conn, empresa_id)
         if not df_desc.empty:
-            with st.expander(f"⚠️ Auditoría: {len(df_desc)} asiento(s) descuadrado(s) en SQLite", expanded=True):
+            with st.expander(f"⚠️ Auditoría: {len(df_desc)} asiento(s) descuadrado(s)", expanded=True):
                 st.dataframe(df_desc, use_container_width=True, hide_index=True)
 
         f1, f2, f3 = st.columns([2, 2, 3])
@@ -1466,7 +1436,8 @@ elif menu == "📝 Asientos Contables" and empresa_id:
         fh = f2.date_input("Hasta", value=datetime.date.today(), key="ld_fh")
         solo_pend = f3.checkbox("⚠️ Solo asientos con líneas sin cuenta", value=False, key="ld_solo_pend")
 
-        df_asientos = pd.read_sql_query(
+        df_asientos = leer_df(
+            conn,
             """
             SELECT ac.id, ac.num_asiento AS "Asiento", ac.fecha AS "Fecha", ac.tipo_asiento AS "Tipo",
                    COALESCE(ac.num_comprobante, '') AS "Comprobante", ac.concepto AS "Concepto",
@@ -1474,9 +1445,10 @@ elif menu == "📝 Asientos Contables" and empresa_id:
                    SUM(CASE WHEN ad.cuenta_id IS NULL THEN 1 ELSE 0 END) AS "Sin Cuenta"
             FROM asientos_cabecera ac LEFT JOIN asientos_detalle ad ON ac.id = ad.asiento_id
             WHERE ac.empresa_id = ? AND ac.fecha BETWEEN ? AND ?
-            GROUP BY ac.id ORDER BY ac.fecha DESC, ac.num_asiento DESC
+            GROUP BY ac.id, ac.num_asiento, ac.fecha, ac.tipo_asiento, ac.num_comprobante, ac.concepto
+            ORDER BY ac.fecha DESC, ac.num_asiento DESC
             """,
-            conn, params=(empresa_id, str(fd), str(fh)),
+            (empresa_id, str(fd), str(fh)),
         )
         if solo_pend and not df_asientos.empty:
             df_asientos = df_asientos[df_asientos["Sin Cuenta"] > 0].reset_index(drop=True)
@@ -1496,7 +1468,8 @@ elif menu == "📝 Asientos Contables" and empresa_id:
             as_sel_lbl = st.selectbox("Seleccione un asiento:", list(opc_as.keys()), key="ld_sel_asiento")
             asiento_id_sel = opc_as[as_sel_lbl]
 
-            df_lineas = pd.read_sql_query(
+            df_lineas = leer_df(
+                conn,
                 """
                 SELECT ad.id AS det_id, COALESCE(c.codigo, ad.codigo_cuenta_pendiente, '') AS "Código",
                        COALESCE(c.nombre, '(Pendiente)') AS "Cuenta", COALESCE(ad.tarifa_iva, 'SIN_IVA') AS "IVA",
@@ -1506,7 +1479,7 @@ elif menu == "📝 Asientos Contables" and empresa_id:
                 FROM asientos_detalle ad LEFT JOIN catalogo_cuentas c ON ad.cuenta_id = c.id
                 WHERE ad.asiento_id = ? ORDER BY ad.id ASC
                 """,
-                conn, params=(asiento_id_sel,),
+                (asiento_id_sel,),
             )
             st.dataframe(df_lineas.drop(columns=["det_id"]), use_container_width=True, hide_index=True)
 
@@ -1519,7 +1492,7 @@ elif menu == "📝 Asientos Contables" and empresa_id:
                 m2.metric("Total Haber (₡)", f"₡ {sum_h:,.2f}")
                 m3.metric("Diferencia", f"₡ {dif_dh:,.2f}")
                 if abs(dif_dh) >= 0.02:
-                    st.warning("⚠️ Este asiento está descuadrado en la tabla de detalle. Puede corregir los montos abajo.")
+                    st.warning("⚠️ Este asiento está descuadrado en la tabla de detalle.")
 
             df_cat_ed = obtener_catalogo(conn, empresa_id)
             if not df_lineas.empty and not df_cat_ed.empty:
@@ -1535,16 +1508,34 @@ elif menu == "📝 Asientos Contables" and empresa_id:
                     new_debe = ec2.number_input("Debe (₡)", min_value=0.0, value=float(lin_actual["Debe (₡)"] or 0.0), format="%.2f", key="ld_new_debe")
                     new_haber = ec3.number_input("Haber (₡)", min_value=0.0, value=float(lin_actual["Haber (₡)"] or 0.0), format="%.2f", key="ld_new_haber")
                     if st.form_submit_button("✏️ Guardar Línea (Cuenta y Montos)", type="primary"):
-                        conn.execute("UPDATE asientos_detalle SET cuenta_id = ?, codigo_cuenta_pendiente = '', debe = ?, haber = ? WHERE id = ?", (opc_cta_ed[cta_new_lbl], float(new_debe), float(new_haber), lin_id_sel))
-                        guardar_y_sincronizar(conn); st.success("Línea actualizada."); st.rerun()
+                        try:
+                            conn.execute("UPDATE asientos_detalle SET cuenta_id = ?, codigo_cuenta_pendiente = '', debe = ?, haber = ? WHERE id = ?", (opc_cta_ed[cta_new_lbl], float(new_debe), float(new_haber), lin_id_sel))
+                            guardar_y_sincronizar(conn)
+                            st.success("Línea actualizada.")
+                            st.rerun()
+                        except Exception as e:
+                            conn.rollback()
+                            st.error(f"Error al actualizar línea: {e}")
 
             col_del_ind, col_del_lin, _ = st.columns([2, 2, 3])
             if col_del_ind.button("🗑️ Borrar Este Asiento", key="btn_borrar_asiento_ind"):
-                _eliminar_asientos_por_ids(conn, [asiento_id_sel])
-                guardar_y_sincronizar(conn); st.warning("Asiento eliminado."); st.rerun()
+                try:
+                    _eliminar_asientos_por_ids(conn, [asiento_id_sel])
+                    guardar_y_sincronizar(conn)
+                    st.warning("Asiento eliminado.")
+                    st.rerun()
+                except Exception as e:
+                    conn.rollback()
+                    st.error(f"Error al borrar asiento: {e}")
             if not df_lineas.empty and col_del_lin.button("✂️ Borrar Línea Seleccionada", key="btn_borrar_linea_ind"):
-                conn.execute("DELETE FROM asientos_detalle WHERE id = ?", (lin_id_sel,))
-                guardar_y_sincronizar(conn); st.warning("Línea eliminada."); st.rerun()
+                try:
+                    conn.execute("DELETE FROM asientos_detalle WHERE id = ?", (lin_id_sel,))
+                    guardar_y_sincronizar(conn)
+                    st.warning("Línea eliminada.")
+                    st.rerun()
+                except Exception as e:
+                    conn.rollback()
+                    st.error(f"Error al borrar línea: {e}")
 
             st.divider()
             st.markdown("#### 🗑️ Borrado Masivo de Asientos")
@@ -1566,26 +1557,39 @@ elif menu == "📝 Asientos Contables" and empresa_id:
             if ids_m:
                 conf_m = st.checkbox(f"Confirmo eliminar {len(ids_m)} asiento(s).", key="conf_borrado_masivo")
                 if st.button(f"🗑️ Borrar {len(ids_m)} Marcado(s)", type="primary", disabled=not conf_m):
-                    n_del = _eliminar_asientos_por_ids(conn, ids_m)
-                    guardar_y_sincronizar(conn); st.session_state["ld_all"] = False; st.warning(f"Eliminados {n_del} asiento(s)."); st.rerun()
+                    try:
+                        n_del = _eliminar_asientos_por_ids(conn, ids_m)
+                        guardar_y_sincronizar(conn)
+                        st.session_state["ld_all"] = False
+                        st.warning(f"Eliminados {n_del} asiento(s).")
+                        st.rerun()
+                    except Exception as e:
+                        conn.rollback()
+                        st.error(f"Error en borrado masivo: {e}")
 
 elif menu == "📥 Importar desde Excel" and empresa_id:
     renderizar_bloque_correccion_cascada(conn, empresa_id, key_prefix="imp_casc")
     up = st.file_uploader("Excel (.xlsx)", type=["xlsx"])
     if up and st.button("🚀 Importar", type="primary"):
-        df_i = pd.read_excel(up); df_i.columns = [str(c).strip().lower() for c in df_i.columns]
-        mapa = {str(r["codigo"]).strip(): int(r["id"]) for _, r in obtener_catalogo(conn, empresa_id).iterrows()}
-        alias = obtener_alias_codigos(conn, empresa_id)
-        cur = conn.cursor()
-        for num_a, g in df_i.groupby("num_asiento"):
-            prim = g.iloc[0]; fs = pd.to_datetime(prim["fecha"]).strftime("%Y-%m-%d")
-            cur.execute("INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro) VALUES (?, ?, ?, ?, ?, 'Diario', ?)", (empresa_id, int(num_a), fs, fs[:7], str(prim["concepto"]).strip(), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-            aid = cur.lastrowid
-            for _, r in g.iterrows():
-                cod = str(r["codigo_cuenta"]).strip(); cr = alias.get(cod, cod)
-                cid, cp = (mapa[cr], "") if cr in mapa else (None, cod)
-                cur.execute("INSERT INTO asientos_detalle (asiento_id, cuenta_id, codigo_cuenta_pendiente, debe, haber, conciliado) VALUES (?, ?, ?, ?, ?, 0)", (aid, cid, cp, float(r["debe"] or 0), float(r["haber"] or 0)))
-        guardar_y_sincronizar(conn); st.success("Importado.")
+        try:
+            df_i = pd.read_excel(up)
+            df_i.columns = [str(c).strip().lower() for c in df_i.columns]
+            mapa = {str(r["codigo"]).strip(): int(r["id"]) for _, r in obtener_catalogo(conn, empresa_id).iterrows()}
+            alias = obtener_alias_codigos(conn, empresa_id)
+            cur = conn.cursor()
+            for num_a, g in df_i.groupby("num_asiento"):
+                prim = g.iloc[0]; fs = pd.to_datetime(prim["fecha"]).strftime("%Y-%m-%d")
+                cur.execute("INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro) VALUES (?, ?, ?, ?, ?, 'Diario', ?)", (empresa_id, int(num_a), fs, fs[:7], str(prim["concepto"]).strip(), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+                aid = cur.lastrowid
+                for _, r in g.iterrows():
+                    cod = str(r["codigo_cuenta"]).strip(); cr = alias.get(cod, cod)
+                    cid, cp = (mapa[cr], "") if cr in mapa else (None, cod)
+                    cur.execute("INSERT INTO asientos_detalle (asiento_id, cuenta_id, codigo_cuenta_pendiente, debe, haber, conciliado) VALUES (?, ?, ?, ?, ?, 0)", (aid, cid, cp, float(r["debe"] or 0), float(r["haber"] or 0)))
+            guardar_y_sincronizar(conn)
+            st.success("Importado.")
+        except Exception as e:
+            conn.rollback()
+            st.error(f"Error al importar: {e}")
 
 elif menu == "🏦 Conciliación Bancaria" and empresa_id:
     st.info("Módulo de conciliación bancaria listo.")
@@ -1599,31 +1603,17 @@ elif menu == "🏛️ Impuesto Renta (D-101)" and empresa_id:
     reporte_renta.renderizar_modulo_renta(conn, empresa_id, empresa_info)
 
 elif menu == "🛡️ Respaldos y Nube":
-    st.subheader("🛡️ Respaldos Locales y Sincronización en la Nube")
+    st.subheader("🛡️ Estado de Base de Datos en la Nube y Respaldos")
     tiene_gcp, claves = _estado_secrets_sheets()
-    ultimo = st.session_state.get("ultimo_sync_sheets")
+    motor_txt = "Supabase (PostgreSQL)" if _es_postgres(conn) else "SQLite Local"
     m1, m2, m3 = st.columns(3)
-    m1.metric("Secrets Sheets", "Sí" if tiene_gcp else "No")
-    m2.metric("Último sync", ultimo["ts"] if ultimo else "Sin registro")
-    m3.metric("Estado", "OK" if (ultimo and ultimo["ok"]) else ("Error" if ultimo else "Pendiente"))
-    if ultimo:
-        (st.success if ultimo["ok"] else st.warning)(f"[{ultimo['accion'].upper()}] {ultimo['msg']}")
-    if not tiene_gcp:
-        st.info(f"Faltan credenciales de Google Sheets en secrets. Claves visibles: `{claves or 'ninguna'}`.")
-
-    c1, c2 = st.columns(2)
-    if c1.button("⬆️ Subir BD a la Nube Ahora", type="primary", use_container_width=True):
-        guardar_y_sincronizar(conn, sincronizar_nube=True)
-        st.rerun()
-    conf_b = c2.checkbox("Confirmo sobrescribir BD local", key="conf_b_nube")
-    if c2.button("⬇️ Descargar desde la Nube", disabled=not conf_b, use_container_width=True):
-        ok, msg = _sincronizar_sheets_seguro(conn, "bajar")
-        if ok:
-            st.cache_resource.clear()
-        (st.success if ok else st.error)(msg); st.rerun()
+    m1.metric("Motor Activo", motor_txt)
+    m2.metric("DATABASE_URL", "Configurada" if ("DATABASE_URL" in st.secrets) else "No")
+    m3.metric("Secrets Sheets", "Sí" if tiene_gcp else "No")
+    st.info("La operación diaria ahora lee y guarda directamente en Supabase (PostgreSQL), sin sincronizaciones manuales ni sobrescrituras de Google Sheets.")
 
     st.divider()
-    if st.button("💾 Crear Respaldo ZIP Ahora", type="primary"):
+    if st.button("💾 Crear Respaldo ZIP de Código/BD Local", type="primary"):
         rz = ejecutar_backup_automatico(DB_PATH, motivo="manual")
         with open(rz, "rb") as f:
             st.download_button("⬇️ Descargar ZIP", f.read(), file_name=os.path.basename(rz), key="dl_zip_nuevo")
@@ -1640,4 +1630,5 @@ elif menu == "🛡️ Respaldos y Nube":
             ok, msg = restaurar_bd_desde_zip(rz, DB_PATH)
             if ok:
                 st.cache_resource.clear()
-            (st.success if ok else st.error)(msg); st.rerun()
+            (st.success if ok else st.error)(msg)
+            st.rerun()

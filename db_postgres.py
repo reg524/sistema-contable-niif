@@ -1,0 +1,159 @@
+import os
+import re
+import pandas as pd
+import psycopg2
+import streamlit as st
+
+
+class PgCursorWrapper:
+    """Cursor compatible con llamadas básicas estilo sqlite3."""
+
+    def __init__(self, cur):
+        self._cur = cur
+        self.lastrowid = None
+
+    def _adapt_sql(self, sql: str) -> str:
+        s = sql.strip()
+
+        if s.upper().startswith("PRAGMA"):
+            return "SELECT 1"
+
+        s = re.sub(r"\?(?=(?:[^']*'[^']*')*[^']*$)", "%s", s)
+
+        es_insert_or_ignore = bool(
+            re.match(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\s+", s, flags=re.IGNORECASE)
+        )
+        if es_insert_or_ignore:
+            s = re.sub(
+                r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\s+",
+                "INSERT INTO ",
+                s,
+                flags=re.IGNORECASE,
+            )
+            if "ON CONFLICT" not in s.upper():
+                s = s.rstrip(";") + " ON CONFLICT DO NOTHING"
+
+        if (
+            re.match(r"^\s*INSERT\s+INTO\s+", s, flags=re.IGNORECASE)
+            and "RETURNING" not in s.upper()
+        ):
+            s = s.rstrip(";") + " RETURNING id"
+
+        return s
+
+    def execute(self, sql, params=None):
+        adapted = self._adapt_sql(sql)
+        if adapted == "SELECT 1":
+            self._cur.execute(adapted)
+            return self
+
+        try:
+            if params is None:
+                self._cur.execute(adapted)
+            else:
+                self._cur.execute(adapted, params)
+
+            if (
+                adapted.lstrip().upper().startswith("INSERT")
+                and "RETURNING id" in adapted.upper()
+            ):
+                row = self._cur.fetchone()
+                self.lastrowid = row[0] if row else None
+        except psycopg2.ProgrammingError:
+            if " RETURNING id" in adapted:
+                sin_ret = adapted.replace(" RETURNING id", "")
+                if params is None:
+                    self._cur.execute(sin_ret)
+                else:
+                    self._cur.execute(sin_ret, params)
+                self.lastrowid = None
+            else:
+                raise
+        return self
+
+    def fetchone(self):
+        return self._cur.fetchone()
+
+    def fetchall(self):
+        return self._cur.fetchall()
+
+    @property
+    def description(self):
+        return self._cur.description
+
+    @property
+    def rowcount(self):
+        return self._cur.rowcount
+
+
+class PgConnectionWrapper:
+    """Conexión PostgreSQL con interfaz similar a sqlite3.Connection."""
+
+    def __init__(self, dsn: str):
+        self.dsn = dsn
+        self.es_postgres = True
+        self.conn = psycopg2.connect(dsn)
+        self.conn.autocommit = False
+
+    def _ensure_alive(self):
+        if self.conn.closed != 0:
+            self.conn = psycopg2.connect(self.dsn)
+            self.conn.autocommit = False
+
+    def cursor(self):
+        self._ensure_alive()
+        return PgCursorWrapper(self.conn.cursor())
+
+    def execute(self, sql, params=None):
+        cur = self.cursor()
+        return cur.execute(sql, params)
+
+    def commit(self):
+        self._ensure_alive()
+        self.conn.commit()
+
+    def rollback(self):
+        if self.conn.closed == 0:
+            self.conn.rollback()
+
+    def close(self):
+        if self.conn.closed == 0:
+            self.conn.close()
+
+
+def obtener_database_url() -> str:
+    try:
+        if "DATABASE_URL" in st.secrets and str(st.secrets["DATABASE_URL"]).strip():
+            return str(st.secrets["DATABASE_URL"]).strip()
+    except Exception:
+        pass
+    env_url = os.getenv("DATABASE_URL", "").strip()
+    if env_url:
+        return env_url
+    raise RuntimeError(
+        "No se encontró DATABASE_URL en st.secrets ni en variables de entorno."
+    )
+
+
+def conectar_postgres() -> PgConnectionWrapper:
+    dsn = obtener_database_url()
+    if "sslmode=" not in dsn:
+        sep = "&" if "?" in dsn else "?"
+        dsn = f"{dsn}{sep}sslmode=require"
+    return PgConnectionWrapper(dsn)
+
+
+def leer_df(conn, sql: str, params=None) -> pd.DataFrame:
+    """Lee un DataFrame de forma segura sobre PostgreSQL o SQLite."""
+    raw_conn = getattr(conn, "conn", conn)
+    sql_exec = sql
+    if getattr(conn, "es_postgres", False):
+        sql_exec = re.sub(r"\?(?=(?:[^']*'[^']*')*[^']*$)", "%s", sql)
+    try:
+        if params is None:
+            return pd.read_sql_query(sql_exec, raw_conn)
+        return pd.read_sql_query(sql_exec, raw_conn, params=params)
+    except Exception:
+        if hasattr(conn, "rollback"):
+            conn.rollback()
+        raise

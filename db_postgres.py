@@ -5,6 +5,13 @@ import psycopg2
 import streamlit as st
 
 
+def _preparar_sql_pg(sql: str) -> str:
+    """Convierte ? -> %s y escapa % literales (como LIKE 'MOV-%') para psycopg2."""
+    s = re.sub(r"\?(?=(?:[^']*'[^']*')*[^']*$)", "%s", sql)
+    # Escapar cualquier % que no sea %s ni %%
+    return re.sub(r"%(?![s%])", "%%", s)
+
+
 class PgCursorWrapper:
     """Cursor compatible con llamadas estilo sqlite3 y pandas."""
 
@@ -18,10 +25,8 @@ class PgCursorWrapper:
         if s.upper().startswith("PRAGMA"):
             return "SELECT 1"
 
-        # Convertir placeholders ? -> %s fuera de comillas simples
-        s = re.sub(r"\?(?=(?:[^']*'[^']*')*[^']*$)", "%s", s)
+        s = _preparar_sql_pg(s)
 
-        # INSERT OR IGNORE -> ON CONFLICT DO NOTHING
         es_insert_or_ignore = bool(
             re.match(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\s+", s, flags=re.IGNORECASE)
         )
@@ -35,7 +40,6 @@ class PgCursorWrapper:
             if "ON CONFLICT" not in s.upper():
                 s = s.rstrip(";") + " ON CONFLICT DO NOTHING"
 
-        # En INSERTs sin RETURNING, pedir id para emular lastrowid
         if (
             re.match(r"^\s*INSERT\s+INTO\s+", s, flags=re.IGNORECASE)
             and "RETURNING" not in s.upper()
@@ -176,17 +180,13 @@ def leer_df(conn, sql: str, params=None) -> pd.DataFrame:
     if getattr(conn, "es_postgres", False) and hasattr(conn, "_ensure_alive"):
         conn._ensure_alive()
 
-    sql_exec = sql
     params_exec = None
     if params is not None:
-        if isinstance(params, (list, tuple)):
-            params_exec = tuple(params)
-        else:
-            params_exec = (params,)
+        params_exec = tuple(params) if isinstance(params, (list, tuple)) else (params,)
 
     try:
         if getattr(conn, "es_postgres", False):
-            sql_pg = re.sub(r"\?(?=(?:[^']*'[^']*')*[^']*$)", "%s", sql_exec)
+            sql_pg = _preparar_sql_pg(sql)
             raw_conn = conn.conn
             with raw_conn.cursor() as cur:
                 if params_exec is None or len(params_exec) == 0:
@@ -198,8 +198,8 @@ def leer_df(conn, sql: str, params=None) -> pd.DataFrame:
             return pd.DataFrame(rows, columns=cols)
 
         if params_exec is None or len(params_exec) == 0:
-            return pd.read_sql_query(sql_exec, conn)
-        return pd.read_sql_query(sql_exec, conn, params=params_exec)
+            return pd.read_sql_query(sql, conn)
+        return pd.read_sql_query(sql, conn, params=params_exec)
     except Exception:
         if hasattr(conn, "rollback"):
             conn.rollback()

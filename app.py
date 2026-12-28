@@ -956,12 +956,14 @@ def _calcular_huella_diaria_detallada(empresa_id, fecha_dia, componentes_dict):
 def _buscar_asientos_diarios_previos(conn, empresa_id, fechas_lista, tipo_asiento_sel=None):
     if not fechas_lista:
         return pd.DataFrame(columns=["id", "num_asiento", "fecha", "tipo_asiento", "concepto", "monto_debe"])
-    fechas_str = sorted({str(f) for f in fechas_lista})
+    fechas_str = sorted({str(f).strip() for f in fechas_lista if str(f).strip()})
+    if not fechas_str:
+        return pd.DataFrame(columns=["id", "num_asiento", "fecha", "tipo_asiento", "concepto", "monto_debe"])
     ph = ",".join(["?"] * len(fechas_str))
     return leer_df(
         conn,
         f"SELECT ac.id, ac.num_asiento, ac.fecha, ac.tipo_asiento, ac.concepto, COALESCE(SUM(ad.debe), 0.0) AS monto_debe FROM asientos_cabecera ac LEFT JOIN asientos_detalle ad ON ac.id = ad.asiento_id WHERE ac.empresa_id = ? AND ac.num_comprobante LIKE 'MOV-%' AND ac.fecha IN ({ph}) GROUP BY ac.id, ac.num_asiento, ac.fecha, ac.tipo_asiento, ac.concepto ORDER BY ac.fecha ASC, ac.num_asiento ASC",
-        [int(empresa_id)] + fechas_str,
+        tuple([int(empresa_id)] + fechas_str),
     )
 
 
@@ -971,8 +973,8 @@ def _eliminar_asientos_por_ids(conn, ids_asientos):
     ids_limpios = [int(x) for x in ids_asientos]
     ph = ",".join(["?"] * len(ids_limpios))
     cur = conn.cursor()
-    cur.execute(f"DELETE FROM asientos_detalle WHERE asiento_id IN ({ph})", ids_limpios)
-    res = cur.execute(f"DELETE FROM asientos_cabecera WHERE id IN ({ph})", ids_limpios)
+    cur.execute(f"DELETE FROM asientos_detalle WHERE asiento_id IN ({ph})", tuple(ids_limpios))
+    res = cur.execute(f"DELETE FROM asientos_cabecera WHERE id IN ({ph})", tuple(ids_limpios))
     return int(res.rowcount or 0)
 
 
@@ -1074,7 +1076,7 @@ def importar_movimientos_diarios_multiconcepto(
     try:
         if modo_reemplazar and not df_prev.empty:
             ids_b = [int(x) for x in df_prev["id"].tolist()]
-            huellas -= {r[0] for r in cur.execute(f"SELECT huella_origen FROM asientos_cabecera WHERE id IN ({','.join(['?']*len(ids_b))}) AND huella_origen IS NOT NULL", ids_b).fetchall()}
+            huellas -= {r[0] for r in cur.execute(f"SELECT huella_origen FROM asientos_cabecera WHERE id IN ({','.join(['?']*len(ids_b))}) AND huella_origen IS NOT NULL", tuple(ids_b)).fetchall()}
             reemplazados = _eliminar_asientos_por_ids(conn, ids_b)
             conn.commit()
 

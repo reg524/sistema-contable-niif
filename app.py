@@ -78,11 +78,12 @@ def renderizar_encabezado_corporativo(empresa_info, subtitulo=""):
 
 
 def _limpiar_monto(serie):
-    """Limpia cadenas monetarias (₡, $, comas, espacios, paréntesis) y convierte a float."""
+    """Limpia cadenas monetarias (₡, $, espacios, comas/puntos europeos o americanos) a float."""
     if pd.api.types.is_numeric_dtype(serie):
         return pd.to_numeric(serie, errors="coerce").fillna(0.0)
     limpio = (
         serie.astype(str)
+        .str.replace("\xa0", "", regex=False)
         .str.replace("₡", "", regex=False)
         .str.replace("¢", "", regex=False)
         .str.replace("$", "", regex=False)
@@ -109,7 +110,7 @@ def _limpiar_monto(serie):
                 txt = txt.replace(",", "")
         elif "," in txt:
             partes = txt.split(",")
-            if len(partes[-1]) == 2:
+            if len(partes[-1]) in (1, 2):
                 txt = txt.replace(".", "").replace(",", ".")
             else:
                 txt = txt.replace(",", "")
@@ -1056,7 +1057,15 @@ def importar_movimientos_diarios_multiconcepto(
     df_work = df_work[df_work["_fecha_dt"].notna()].copy()
     if df_work.empty:
         return False, "Sin fechas válidas."
-    df_work["_moneda"] = df_work[col_moneda].astype(str).str.strip().str.upper().apply(lambda m: "USD" if m in {"USD", "DOLARES", "DÓLARES", "$"} else "CRC") if col_moneda else "CRC"
+    df_work["_moneda"] = (
+        df_work[col_moneda]
+        .astype(str)
+        .str.strip()
+        .str.upper()
+        .apply(lambda m: "USD" if m in {"USD", "DOLARES", "DÓLARES"} else "CRC")
+        if col_moneda
+        else "CRC"
+    )
 
     cache_tc = {}
     tarifa_keys = ["13%", "4%", "2%", "1%", "EXENTO", "SIN_IVA"]
@@ -1125,7 +1134,19 @@ def importar_movimientos_diarios_multiconcepto(
                 ic_tk = round(float(grp[f"_iva_col_{tk}"].sum()), 2)
                 u_tk = round(float((grp[f"_base_usd_{tk}"] + grp[f"_iva_usd_{tk}"]).sum()), 2)
                 tot_u = round(tot_u + u_tk, 2)
-                iva_tk = 0.0 if tk in ("EXENTO", "SIN_IVA") else (ic_tk if (cfg.get("col_iva") and cfg.get("col_iva") != "(Ninguna)" and ic_tk > 0) else round(b_tk * tasa_map[tk], 2)) if modo_calculo.startswith("Base gravada + IVA calculado") else ic_tk
+                if tk in ("EXENTO", "SIN_IVA"):
+                    iva_tk = 0.0
+                else:
+                    if (
+                        cfg.get("col_iva")
+                        and cfg.get("col_iva") != "(Ninguna)"
+                        and cfg.get("col_iva") != cfg.get("col_base")
+                        and ic_tk != 0
+                        and abs(ic_tk) < abs(b_tk) * 0.5
+                    ):
+                        iva_tk = ic_tk
+                    else:
+                        iva_tk = round(b_tk * tasa_map[tk], 2)
                 if b_tk == 0 and iva_tk == 0:
                     continue
                 tot_b = round(tot_b + b_tk, 2)

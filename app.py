@@ -1057,15 +1057,7 @@ def importar_movimientos_diarios_multiconcepto(
     df_work = df_work[df_work["_fecha_dt"].notna()].copy()
     if df_work.empty:
         return False, "Sin fechas válidas."
-    df_work["_moneda"] = (
-        df_work[col_moneda]
-        .astype(str)
-        .str.strip()
-        .str.upper()
-        .apply(lambda m: "USD" if m in {"USD", "DOLARES", "DÓLARES"} else "CRC")
-        if col_moneda
-        else "CRC"
-    )
+    df_work["_moneda"] = "CRC"
 
     cache_tc = {}
     tarifa_keys = ["13%", "4%", "2%", "1%", "EXENTO", "SIN_IVA"]

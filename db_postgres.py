@@ -8,7 +8,6 @@ import streamlit as st
 def _preparar_sql_pg(sql: str) -> str:
     """Convierte ? -> %s y escapa % literales (como LIKE 'MOV-%') para psycopg2."""
     s = re.sub(r"\?(?=(?:[^']*'[^']*')*[^']*$)", "%s", sql)
-    # Escapar cualquier % que no sea %s ni %%
     return re.sub(r"%(?![s%])", "%%", s)
 
 
@@ -64,7 +63,8 @@ class PgCursorWrapper:
 
             if (
                 adapted.lstrip().upper().startswith("INSERT")
-                and "RETURNING id" in adapted.upper()
+                and "RETURNING" in adapted.upper()
+                and self._cur.description is not None
             ):
                 row = self._cur.fetchone()
                 self.lastrowid = row[0] if row else None

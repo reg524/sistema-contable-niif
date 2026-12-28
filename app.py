@@ -136,6 +136,20 @@ def _es_postgres(conn):
     return bool(getattr(conn, "es_postgres", False))
 
 
+def _insertar_y_obtener_id(conn, cur, sql, params):
+    """Ejecuta un INSERT y garantiza devolver el ID generado tanto en PostgreSQL como en SQLite."""
+    if _es_postgres(conn):
+        cur.execute(sql.rstrip(";") + " RETURNING id", params)
+        row_id = cur.fetchone()
+        aid = int(row_id[0]) if row_id else cur.lastrowid
+    else:
+        cur.execute(sql, params)
+        aid = cur.lastrowid
+    if aid is None:
+        raise RuntimeError(f"No se pudo obtener el ID generado para la consulta: {sql[:80]}")
+    return int(aid)
+
+
 def asegurar_columna_activa_empresas(conn):
     """En PostgreSQL el esquema ya está creado/migrado; solo verifica en SQLite local."""
     if _es_postgres(conn):
@@ -580,8 +594,12 @@ def sincronizar_cuenta_global_a_empresas(conn, codigo, nombre, tipo, acepta_movi
             cid = int(row[0])
             cur.execute("UPDATE catalogo_cuentas SET nombre = ?, tipo = ?, acepta_movimiento = ? WHERE id = ?", (nom, tp, acepta, cid))
         else:
-            cur.execute("INSERT INTO catalogo_cuentas (empresa_id, codigo, nombre, tipo, acepta_movimiento) VALUES (?, ?, ?, ?, ?)", (eid, cod, nom, tp, acepta))
-            cid = int(cur.lastrowid)
+            cid = _insertar_y_obtener_id(
+                conn,
+                cur,
+                "INSERT INTO catalogo_cuentas (empresa_id, codigo, nombre, tipo, acepta_movimiento) VALUES (?, ?, ?, ?, ?)",
+                (eid, cod, nom, tp, acepta),
+            )
             afectadas += 1
         cur.execute("UPDATE asientos_detalle SET cuenta_id = ?, codigo_cuenta_pendiente = '' WHERE codigo_cuenta_pendiente = ? AND asiento_id IN (SELECT id FROM asientos_cabecera WHERE empresa_id = ?)", (cid, cod, eid))
     return afectadas
@@ -717,8 +735,12 @@ def crear_cuenta_catalogo(conn, empresa_id, codigo, nombre, tipo, acepta_movimie
         if not leer_df(conn, "SELECT id FROM catalogo_cuentas WHERE empresa_id = ? AND codigo = ?", (int(empresa_id), cod)).empty:
             return False, f"El código '{cod}' ya existe."
         cur = conn.cursor()
-        cur.execute("INSERT INTO catalogo_cuentas (empresa_id, codigo, nombre, tipo, acepta_movimiento) VALUES (?, ?, ?, ?, ?)", (int(empresa_id), cod, nom, str(tipo).strip(), int(acepta_movimiento)))
-        cid = cur.lastrowid
+        cid = _insertar_y_obtener_id(
+            conn,
+            cur,
+            "INSERT INTO catalogo_cuentas (empresa_id, codigo, nombre, tipo, acepta_movimiento) VALUES (?, ?, ?, ?, ?)",
+            (int(empresa_id), cod, nom, str(tipo).strip(), int(acepta_movimiento)),
+        )
         cur.execute("UPDATE asientos_detalle SET cuenta_id = ?, codigo_cuenta_pendiente = '' WHERE codigo_cuenta_pendiente = ? AND asiento_id IN (SELECT id FROM asientos_cabecera WHERE empresa_id = ?)", (int(cid), cod, int(empresa_id)))
         guardar_y_sincronizar(conn)
         return True, f"Cuenta '{cod} - {nom}' creada."
@@ -1150,11 +1172,12 @@ def importar_movimientos_diarios_multiconcepto(
             if not modo_reemplazar and huella in huellas:
                 omitidos += 1
                 continue
-            cur.execute(
+            aid = _insertar_y_obtener_id(
+                conn,
+                cur,
                 "INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro, fecha_comprobante, forma_pago, num_comprobante, num_cheque, usuario_creacion, moneda_dig, tipo_cambio_bccr, modalidad_tc, huella_origen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (int(empresa_id), sig_num, f_str, fecha_dia.strftime("%Y-%m"), concepto, tipo_asiento_sel, ahora, f_str, "Consolidado Diario", f"MOV-{fecha_dia.strftime('%Y%m%d')}", "", str(usuario_crea).strip(), "USD" if tot_u > 0 else "CRC", tc_p, "BCCR/Acumulado" if tot_u > 0 else "N/A", huella),
             )
-            aid = cur.lastrowid
             validos = set(mapa_cod.values())
             for cid, mc, mu, ti, cp in l_debe:
                 if mc > 0:
@@ -1278,8 +1301,12 @@ if menu == "🏢 Empresas y Catálogo":
             if st.form_submit_button("💾 Guardar", type="primary") and ced.strip() and raz.strip():
                 try:
                     cur = conn.cursor()
-                    cur.execute("INSERT INTO empresas (tipo_contribuyente, cedula, razon_social, activa) VALUES (?, ?, ?, 1)", (tipo, ced.strip(), raz.strip()))
-                    eid = cur.lastrowid
+                    eid = _insertar_y_obtener_id(
+                        conn,
+                        cur,
+                        "INSERT INTO empresas (tipo_contribuyente, cedula, razon_social, activa) VALUES (?, ?, ?, 1)",
+                        (tipo, ced.strip(), raz.strip()),
+                    )
                     cur.execute("INSERT INTO catalogo_cuentas (empresa_id, codigo, nombre, tipo, acepta_movimiento) SELECT ?, codigo, nombre, tipo, acepta_movimiento FROM plantilla_catalogo_cuentas", (eid,))
                     guardar_y_sincronizar(conn)
                     st.success("Empresa creada.")
@@ -1366,8 +1393,12 @@ elif menu == "📝 Asientos Contables" and empresa_id:
                 sd, sh = float(df_ed["Debe"].fillna(0).sum()), float(df_ed["Haber"].fillna(0).sum())
                 if concepto.strip() and abs(sd - sh) < 0.01 and sd > 0:
                     try:
-                        cur.execute("INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro) VALUES (?, ?, ?, ?, ?, 'Diario', ?)", (empresa_id, num_a, str(fec), fec.strftime("%Y-%m"), concepto.strip(), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-                        aid = cur.lastrowid
+                        aid = _insertar_y_obtener_id(
+                            conn,
+                            cur,
+                            "INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro) VALUES (?, ?, ?, ?, ?, 'Diario', ?)",
+                            (empresa_id, num_a, str(fec), fec.strftime("%Y-%m"), concepto.strip(), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                        )
                         for _, r in df_ed.iterrows():
                             if float(r["Debe"] or 0) > 0 or float(r["Haber"] or 0) > 0:
                                 cur.execute("INSERT INTO asientos_detalle (asiento_id, cuenta_id, debe, haber, conciliado) VALUES (?, ?, ?, ?, 0)", (aid, opc[r["Cuenta"]], float(r["Debe"] or 0), float(r["Haber"] or 0)))
@@ -1581,8 +1612,12 @@ elif menu == "📥 Importar desde Excel" and empresa_id:
             cur = conn.cursor()
             for num_a, g in df_i.groupby("num_asiento"):
                 prim = g.iloc[0]; fs = pd.to_datetime(prim["fecha"]).strftime("%Y-%m-%d")
-                cur.execute("INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro) VALUES (?, ?, ?, ?, ?, 'Diario', ?)", (empresa_id, int(num_a), fs, fs[:7], str(prim["concepto"]).strip(), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
-                aid = cur.lastrowid
+                aid = _insertar_y_obtener_id(
+                    conn,
+                    cur,
+                    "INSERT INTO asientos_cabecera (empresa_id, num_asiento, fecha, periodo, concepto, tipo_asiento, fecha_registro) VALUES (?, ?, ?, ?, ?, 'Diario', ?)",
+                    (empresa_id, int(num_a), fs, fs[:7], str(prim["concepto"]).strip(), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                )
                 for _, r in g.iterrows():
                     cod = str(r["codigo_cuenta"]).strip(); cr = alias.get(cod, cod)
                     cid, cp = (mapa[cr], "") if cr in mapa else (None, cod)

@@ -6,7 +6,7 @@ import streamlit as st
 
 
 class PgCursorWrapper:
-    """Cursor compatible con llamadas estilo sqlite3 y pandas.read_sql_query."""
+    """Cursor compatible con llamadas estilo sqlite3 y pandas."""
 
     def __init__(self, cur):
         self._cur = cur
@@ -176,21 +176,30 @@ def leer_df(conn, sql: str, params=None) -> pd.DataFrame:
     if getattr(conn, "es_postgres", False) and hasattr(conn, "_ensure_alive"):
         conn._ensure_alive()
 
-    raw_conn = getattr(conn, "conn", conn)
     sql_exec = sql
-    params_exec = params
-
-    if getattr(conn, "es_postgres", False):
-        sql_exec = re.sub(r"\?(?=(?:[^']*'[^']*')*[^']*$)", "%s", sql)
-        if params is not None:
+    params_exec = None
+    if params is not None:
+        if isinstance(params, (list, tuple)):
             params_exec = tuple(params)
+        else:
+            params_exec = (params,)
 
     try:
-        if params_exec is None:
-            return pd.read_sql_query(sql_exec, raw_conn)
-        if isinstance(params_exec, (list, tuple)) and len(params_exec) == 0:
-            return pd.read_sql_query(sql_exec, raw_conn)
-        return pd.read_sql_query(sql_exec, raw_conn, params=params_exec)
+        if getattr(conn, "es_postgres", False):
+            sql_pg = re.sub(r"\?(?=(?:[^']*'[^']*')*[^']*$)", "%s", sql_exec)
+            raw_conn = conn.conn
+            with raw_conn.cursor() as cur:
+                if params_exec is None or len(params_exec) == 0:
+                    cur.execute(sql_pg)
+                else:
+                    cur.execute(sql_pg, params_exec)
+                cols = [desc[0] for desc in cur.description] if cur.description else []
+                rows = cur.fetchall()
+            return pd.DataFrame(rows, columns=cols)
+
+        if params_exec is None or len(params_exec) == 0:
+            return pd.read_sql_query(sql_exec, conn)
+        return pd.read_sql_query(sql_exec, conn, params=params_exec)
     except Exception:
         if hasattr(conn, "rollback"):
             conn.rollback()

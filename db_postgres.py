@@ -50,11 +50,13 @@ class PgCursorWrapper:
             self._cur.execute(adapted)
             return self
 
+        params_pg = None if params is None else tuple(params)
+
         try:
-            if params is None:
+            if params_pg is None:
                 self._cur.execute(adapted)
             else:
-                self._cur.execute(adapted, params)
+                self._cur.execute(adapted, params_pg)
 
             if (
                 adapted.lstrip().upper().startswith("INSERT")
@@ -65,10 +67,10 @@ class PgCursorWrapper:
         except psycopg2.ProgrammingError:
             if " RETURNING id" in adapted:
                 sin_ret = adapted.replace(" RETURNING id", "")
-                if params is None:
+                if params_pg is None:
                     self._cur.execute(sin_ret)
                 else:
-                    self._cur.execute(sin_ret, params)
+                    self._cur.execute(sin_ret, params_pg)
                 self.lastrowid = None
             else:
                 raise
@@ -76,7 +78,8 @@ class PgCursorWrapper:
 
     def executemany(self, sql, seq_of_params):
         adapted = self._adapt_sql(sql).replace(" RETURNING id", "")
-        self._cur.executemany(adapted, seq_of_params)
+        params_seq = [tuple(p) for p in seq_of_params]
+        self._cur.executemany(adapted, params_seq)
         return self
 
     def fetchone(self):
@@ -170,14 +173,24 @@ def conectar_postgres() -> PgConnectionWrapper:
 
 def leer_df(conn, sql: str, params=None) -> pd.DataFrame:
     """Lee un DataFrame de forma segura sobre PostgreSQL o SQLite."""
+    if getattr(conn, "es_postgres", False) and hasattr(conn, "_ensure_alive"):
+        conn._ensure_alive()
+
     raw_conn = getattr(conn, "conn", conn)
     sql_exec = sql
+    params_exec = params
+
     if getattr(conn, "es_postgres", False):
         sql_exec = re.sub(r"\?(?=(?:[^']*'[^']*')*[^']*$)", "%s", sql)
+        if params is not None:
+            params_exec = tuple(params)
+
     try:
-        if params is None:
+        if params_exec is None:
             return pd.read_sql_query(sql_exec, raw_conn)
-        return pd.read_sql_query(sql_exec, raw_conn, params=params)
+        if isinstance(params_exec, (list, tuple)) and len(params_exec) == 0:
+            return pd.read_sql_query(sql_exec, raw_conn)
+        return pd.read_sql_query(sql_exec, raw_conn, params=params_exec)
     except Exception:
         if hasattr(conn, "rollback"):
             conn.rollback()
